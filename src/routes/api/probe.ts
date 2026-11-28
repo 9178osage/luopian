@@ -6,6 +6,7 @@ import {
   jobJson,
   readDownloadRequest,
 } from "@/lib/downloader/request-guard";
+import { downloadMessages } from "@/lib/downloader/messages";
 import { parseLocale } from "@/lib/i18n";
 
 export const Route = createFileRoute("/api/probe")({
@@ -19,14 +20,19 @@ export const Route = createFileRoute("/api/probe")({
         if (input instanceof Response) return input;
         const body: { url?: unknown; lang?: unknown } = input;
         const locale = parseLocale(body.lang ?? new URL(request.url).searchParams.get("lang"));
-        const { DownloadError } = await import("@/lib/downloader/engine.server");
-        const { probeVideo } = await import("@/lib/downloader/probe.server");
         try {
-          return jobJson(await probeVideo(body.url, locale, request.signal));
-        } catch (error) {
-          if (error instanceof DownloadError)
-            return jobJson({ error: error.message }, error.status);
-          throw error;
+          const { DownloadError } = await import("@/lib/downloader/engine.server");
+          const { probeVideo } = await import("@/lib/downloader/probe.server");
+          try {
+            return jobJson(await probeVideo(body.url, locale, request.signal));
+          } catch (error) {
+            if (error instanceof DownloadError)
+              return jobJson({ error: error.message }, error.status);
+            throw error;
+          }
+        } catch {
+          // Unexpected failures still answer with JSON the page can show.
+          return jobJson({ error: downloadMessages(locale).previewFailed }, 500);
         }
       },
     },

@@ -6,11 +6,14 @@ import { access, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseUrl, rotateLog } from "./runtime.mjs";
+
 const appDir = path.dirname(fileURLToPath(import.meta.url));
 const runtimeDir = app.isPackaged
   ? path.join(process.resourcesPath, "luopian")
   : path.resolve(appDir, "../dist/desktop");
 const loopback = "127.0.0.1";
+const logLimit = 5 * 1024 ** 2;
 
 let worker = null;
 let mainWindow = null;
@@ -32,7 +35,10 @@ async function openWorkerLog() {
   try {
     const logDir = path.join(app.getPath("userData"), "logs");
     await mkdir(logDir, { recursive: true });
-    const stream = createWriteStream(path.join(logDir, "server.log"), { flags: "a" });
+    const logFile = path.join(logDir, "server.log");
+    // Keep one previous log, so a long-lived install does not grow it without bound.
+    await rotateLog(logFile, logLimit);
+    const stream = createWriteStream(logFile, { flags: "a" });
     stream.on("error", (error) => console.error("[落片]", error.message));
     return stream;
   } catch (error) {
@@ -85,7 +91,7 @@ function configureSession(origin, token) {
   desktopSession.webRequest.onBeforeSendHeaders(
     { urls: [`http://${loopback}/*`] },
     (details, callback) => {
-      if (new URL(details.url).origin === origin) {
+      if (parseUrl(details.url)?.origin === origin) {
         callback({ requestHeaders: { ...details.requestHeaders, "X-Luopian-Desktop": token } });
       } else {
         callback({ requestHeaders: details.requestHeaders });
@@ -103,8 +109,8 @@ function configureSession(origin, token) {
     );
   });
   desktopSession.on("will-download", (_event, item) => {
-    const url = new URL(item.getURL());
-    if (url.origin === origin && /^\/api\/jobs\/[0-9a-f-]+\/file$/.test(url.pathname)) {
+    const url = parseUrl(item.getURL());
+    if (url?.origin === origin && /^\/api\/jobs\/[0-9a-f-]+\/file$/.test(url.pathname)) {
       item.setSaveDialogOptions({
         defaultPath: path.join(app.getPath("downloads"), path.basename(item.getFilename())),
       });
@@ -142,6 +148,8 @@ async function startWorker() {
         ELECTRON_RUN_AS_NODE: "1",
         LUOPIAN_DESKTOP: "1",
         LUOPIAN_DESKTOP_TOKEN: token,
+        // requestSingleInstanceLock below guarantees no other service owns saved jobs.
+        LUOPIAN_SINGLE_INSTANCE: "1",
       },
       stdio: ["ignore", "pipe", "pipe", "ipc"],
       windowsHide: true,
@@ -192,7 +200,7 @@ function stopWorker() {
 }
 
 function openExternal(url) {
-  const { protocol } = new URL(url);
+  const protocol = parseUrl(url)?.protocol;
   if (protocol === "https:" || protocol === "http:") {
     void shell.openExternal(url).catch((error) => console.error("[落片]", error.message));
   }
@@ -217,7 +225,8 @@ async function openWindow() {
       minWidth: 460,
       minHeight: 520,
       title: "落片",
-      backgroundColor: "#0e0f11",
+      // Matches --color-bg in src/styles.css, so the window does not flash a different shade.
+      backgroundColor: "#11131a",
       webPreferences: {
         session: desktopSession,
         contextIsolation: true,
@@ -237,7 +246,7 @@ async function openWindow() {
     });
     for (const eventName of ["will-navigate", "will-redirect"]) {
       window.webContents.on(eventName, (event) => {
-        if (new URL(event.url).origin === origin) return;
+        if (parseUrl(event.url)?.origin === origin) return;
         event.preventDefault();
         if (eventName === "will-navigate") openExternal(event.url);
       });

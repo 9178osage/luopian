@@ -74,24 +74,35 @@ function runCli(args, { input = "", env = {} } = {}) {
   });
 }
 
+const windows = process.platform === "win32";
+// "|" is valid in macOS and Linux folder names, and Windows rejects it.
+const piped = (name) => (windows ? name.replaceAll("|", "-") : name);
+
 function fixture(t, folder = "Saved videos") {
   const root = mkdtempSync(path.join(tmpdir(), "luopian-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const ytdlp = path.join(root, "yt-dlp");
-  const ffmpeg = path.join(root, "ffmpeg");
-  const curl = path.join(root, "curl");
+  // Node scripts stand in for the tools. The CLI runs them with Node, so they work on Windows too.
+  const ytdlp = path.join(root, "yt-dlp.cjs");
+  const ffmpeg = path.join(root, "ffmpeg.cjs");
+  const curl = path.join(root, "curl.cjs");
   const argsFile = path.join(root, "arguments");
   const outDir = path.join(root, folder);
   writeFileSync(
     ffmpeg,
-    '#!/bin/sh\nif [ "$1" = -version ]; then printf "ffmpeg test version\\n"; exit 0; fi\n[ "$LUOPIAN_TEST_MODE" != corrupt ]\n',
-    { mode: 0o755 },
+    `const { writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "-version") {
+  console.log("ffmpeg test version");
+  process.exit(0);
+}
+writeFileSync(process.env.LUOPIAN_TEST_ARGS + ".ffmpeg", JSON.stringify(args));
+process.exit(process.env.LUOPIAN_TEST_MODE === "corrupt" ? 1 : 0);
+`,
   );
-  writeFileSync(curl, "#!/bin/sh\nprintf 'curl test version\\n'\n", { mode: 0o755 });
+  writeFileSync(curl, 'console.log("curl test version");\n');
   writeFileSync(
     ytdlp,
-    `#!/usr/bin/env node
-const { spawn } = require("node:child_process");
+    `const { spawn } = require("node:child_process");
 const { existsSync, writeFileSync } = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
@@ -132,7 +143,6 @@ if (process.env.LUOPIAN_TEST_MODE === "signal") {
   writeFileSync(args[args.indexOf("--print-to-file") + 2], JSON.stringify(out) + "\\n");
 }
 `,
-    { mode: 0o755 },
   );
   return {
     argsFile,
@@ -146,30 +156,24 @@ if (process.env.LUOPIAN_TEST_MODE === "signal") {
   };
 }
 
-test(
-  "CLI saves a video from piped share text to the exact output directory",
-  {
-    skip: process.platform === "win32",
-  },
-  (t) => {
-    const { argsFile, env, outDir } = fixture(t, "Saved videos | Review");
-    const result = runCli(["--quality", "1080", "-o", outDir], {
-      input: `Video shared with you\n「https://youtu.be/${id}?list=PL123」\nOpen the app to watch`,
-      env,
-    });
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(path.join(outDir, "example.mp4")));
-    const args = JSON.parse(readFileSync(argsFile, "utf8"));
-    assert.equal(args.at(-1), url);
-    assert.ok(!args.includes(outDir));
-    assert.equal(readFileSync(path.join(outDir, "example.mp4"), "utf8"), "sample video bytes");
-    assert.equal(
-      args[args.indexOf("--output") + 1],
-      VIDEO_FILENAME.replace(".%(ext)s", " [1080p].%(ext)s"),
-    );
-    assert.ok(args.includes("bv*[height<=1080]+ba/b[height<=1080]"));
-  },
-);
+test("CLI saves a video from piped share text to the exact output directory", (t) => {
+  const { argsFile, env, outDir } = fixture(t, piped("Saved videos | Review"));
+  const result = runCli(["--quality", "1080", "-o", outDir], {
+    input: `Video shared with you\n「https://youtu.be/${id}?list=PL123」\nOpen the app to watch`,
+    env,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(path.join(outDir, "example.mp4")));
+  const args = JSON.parse(readFileSync(argsFile, "utf8"));
+  assert.equal(args.at(-1), url);
+  assert.ok(!args.includes(outDir));
+  assert.equal(readFileSync(path.join(outDir, "example.mp4"), "utf8"), "sample video bytes");
+  assert.equal(
+    args[args.indexOf("--output") + 1],
+    VIDEO_FILENAME.replace(".%(ext)s", " [1080p].%(ext)s"),
+  );
+  assert.ok(args.includes("bv*[height<=1080]+ba/b[height<=1080]"));
+});
 
 test("CLI rejects a share message containing multiple different videos", () => {
   const result = runCli([`Watch ${url} and https://www.bilibili.com/video/BV1bK411W797`]);
@@ -177,135 +181,110 @@ test("CLI rejects a share message containing multiple different videos", () => {
   assert.match(result.stderr, /one download link/i);
 });
 
-test(
-  "CLI downloads the selected Bilibili part with the requested quality",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const { argsFile, env, outDir } = fixture(t);
-    const video = "https://www.bilibili.com/video/BV1bK411W797?p=2";
-    const result = runCli(["--quality", "1080", "-o", outDir, `${video}&spm_id_from=333.1007`], {
-      env,
+test("CLI downloads the selected Bilibili part with the requested quality", (t) => {
+  const { argsFile, env, outDir } = fixture(t);
+  const video = "https://www.bilibili.com/video/BV1bK411W797?p=2";
+  const result = runCli(["--quality", "1080", "-o", outDir, `${video}&spm_id_from=333.1007`], {
+    env,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(path.join(outDir, "example.mp4")));
+  const args = JSON.parse(readFileSync(argsFile, "utf8"));
+  assert.deepEqual(args.slice(-2), ["--", video]);
+  assert.equal(args[args.indexOf("--format") + 1], "bv*[height<=1080]+ba/b[height<=1080]");
+  assert.equal(args[args.indexOf("--use-extractors") + 1], "BiliBili");
+  assert.equal(args[args.indexOf("--break-match-filters") + 1], "!playlist_index");
+  assert.ok(args.includes("--no-playlist"));
+  assert.ok(!args.includes("--js-runtimes"));
+  assert.ok(!args.includes("--remote-components"));
+});
+
+test("CLI selects silent MP4 and applies the requested quality", (t) => {
+  const { argsFile, env, outDir } = fixture(t);
+  const result = runCli(["-f", "mp4-silent", "-q", "1080", "-o", outDir, url], { env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(path.join(outDir, "example.mp4")));
+  const args = JSON.parse(readFileSync(argsFile, "utf8"));
+  const format = args[args.indexOf("--format") + 1];
+  assert.equal(format, "bv[height<=1080]/b[height<=1080]");
+  assert.equal(args[args.indexOf("--remux-video") + 1], "mp4");
+  assert.match(args[args.indexOf("--postprocessor-args") + 1], /^Metadata\+ffmpeg_o:.*-an/);
+  assert.ok(!args.includes("--paths"));
+  assert.match(args[args.indexOf("--output") + 1], /\[silent\]/);
+  assert.ok(!args.includes("--extract-audio"));
+  assert.deepEqual(readdirSync(outDir), ["example.mp4"]);
+});
+
+test("CLI selects MP3, ignores video quality and verifies the output extension", (t) => {
+  const { argsFile, env, outDir } = fixture(t);
+  const command = ["--format", "mp3", "-q", "1080", "-o", outDir, url];
+  const result = runCli(command, { env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(path.join(outDir, "example.mp3")));
+  const args = JSON.parse(readFileSync(argsFile, "utf8"));
+  assert.equal(args[args.indexOf("--audio-format") + 1], "mp3");
+  assert.ok(args.includes("--extract-audio"));
+  assert.doesNotMatch(args[args.indexOf("--format") + 1], /height/);
+  assert.equal(args[args.indexOf("--output") + 1], VIDEO_FILENAME);
+
+  const invalid = runCli(command, { env: { ...env, LUOPIAN_TEST_MODE: "wrong-format" } });
+  assert.equal(invalid.status, 1, invalid.stderr);
+  assert.match(invalid.stderr, /complete file in the requested format/i);
+  assert.doesNotMatch(invalid.stdout, /saved to/i);
+});
+
+test("CLI fails when yt-dlp exits unsuccessfully or reports an invalid file", (t) => {
+  const { env, outDir } = fixture(t);
+  for (const [mode, expectedError] of [
+    ["exit", /exit code 8/i],
+    ["empty", /complete file in the requested format/i],
+    ["outside", /complete file in the requested format/i],
+  ]) {
+    const result = runCli(["-p", "best", "-o", outDir, url], {
+      env: { ...env, LUOPIAN_TEST_MODE: mode },
     });
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(path.join(outDir, "example.mp4")));
-    const args = JSON.parse(readFileSync(argsFile, "utf8"));
-    assert.deepEqual(args.slice(-2), ["--", video]);
-    assert.equal(args[args.indexOf("--format") + 1], "bv*[height<=1080]+ba/b[height<=1080]");
-    assert.equal(args[args.indexOf("--use-extractors") + 1], "BiliBili");
-    assert.equal(args[args.indexOf("--break-match-filters") + 1], "!playlist_index");
-    assert.ok(args.includes("--no-playlist"));
-    assert.ok(!args.includes("--js-runtimes"));
-    assert.ok(!args.includes("--remote-components"));
-  },
-);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, expectedError);
+    assert.doesNotMatch(result.stdout, /saved to/i);
+  }
+});
 
-test(
-  "CLI selects silent MP4 and applies the requested quality",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const { argsFile, env, outDir } = fixture(t);
-    const result = runCli(["-f", "mp4-silent", "-q", "1080", "-o", outDir, url], { env });
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(path.join(outDir, "example.mp4")));
-    const args = JSON.parse(readFileSync(argsFile, "utf8"));
-    const format = args[args.indexOf("--format") + 1];
-    assert.equal(format, "bv[height<=1080]/b[height<=1080]");
-    assert.equal(args[args.indexOf("--remux-video") + 1], "mp4");
-    assert.match(args[args.indexOf("--postprocessor-args") + 1], /^Metadata\+ffmpeg_o:.*-an/);
-    assert.ok(!args.includes("--paths"));
-    assert.match(args[args.indexOf("--output") + 1], /\[silent\]/);
-    assert.ok(!args.includes("--extract-audio"));
-    assert.deepEqual(readdirSync(outDir), ["example.mp4"]);
-  },
-);
-
-test(
-  "CLI selects MP3, ignores video quality and verifies the output extension",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const { argsFile, env, outDir } = fixture(t);
-    const command = ["--format", "mp3", "-q", "1080", "-o", outDir, url];
-    const result = runCli(command, { env });
-    assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(path.join(outDir, "example.mp3")));
-    const args = JSON.parse(readFileSync(argsFile, "utf8"));
-    assert.equal(args[args.indexOf("--audio-format") + 1], "mp3");
-    assert.ok(args.includes("--extract-audio"));
-    assert.doesNotMatch(args[args.indexOf("--format") + 1], /height/);
-    assert.equal(args[args.indexOf("--output") + 1], VIDEO_FILENAME);
-
-    const invalid = runCli(command, { env: { ...env, LUOPIAN_TEST_MODE: "wrong-format" } });
-    assert.equal(invalid.status, 1, invalid.stderr);
-    assert.match(invalid.stderr, /complete file in the requested format/i);
-    assert.doesNotMatch(invalid.stdout, /saved to/i);
-  },
-);
-
-test(
-  "CLI fails when yt-dlp exits unsuccessfully or reports an invalid file",
-  {
-    skip: process.platform === "win32",
-  },
-  (t) => {
-    const { env, outDir } = fixture(t);
-    for (const [mode, expectedError] of [
-      ["exit", /exit code 8/i],
-      ["empty", /complete file in the requested format/i],
-      ["outside", /complete file in the requested format/i],
-    ]) {
-      const result = runCli(["-p", "best", "-o", outDir, url], {
-        env: { ...env, LUOPIAN_TEST_MODE: mode },
-      });
-      assert.equal(result.status, 1, result.stderr);
-      assert.match(result.stderr, expectedError);
-      assert.doesNotMatch(result.stdout, /saved to/i);
-    }
-  },
-);
-
-test(
-  "CLI retains download fragments and replaces interrupted conversions for every format",
-  { skip: process.platform === "win32" },
-  (t) => {
-    for (const format of ["mp4", "mp4-silent", "mp3"]) {
-      const { env, outDir } = fixture(t, "Saved | videos");
-      const args = ["-f", format, "-o", outDir, url];
-      const interrupted = runCli(args, {
-        env: { ...env, LUOPIAN_TEST_MODE: "interrupted-conversion" },
-      });
-      assert.equal(interrupted.status, 1);
-      assert.equal(readdirSync(outDir).length, 1);
-      assert.match(readdirSync(outDir)[0], /^\.luopian-resume-/);
-      const filename = format === "mp3" ? "example.mp3" : "example.mp4";
-      writeFileSync(path.join(outDir, filename), "previous download");
-
-      const recovered = runCli(args, { env: { ...env, LUOPIAN_TEST_MODE: "resume" } });
-      assert.equal(recovered.status, 0, recovered.stderr);
-      const recoveredName = filename.replace(/\.(mp3|mp4)$/, " (1).$1");
-      assert.deepEqual(readdirSync(outDir).sort(), [recoveredName, filename]);
-      assert.equal(readFileSync(path.join(outDir, filename), "utf8"), "previous download");
-      assert.equal(readFileSync(path.join(outDir, recoveredName), "utf8"), "sample video bytes");
-    }
-  },
-);
-
-test(
-  "CLI rejects a completed path that fails media validation",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const { env, outDir } = fixture(t);
-    const result = runCli(["-f", "mp3", "-o", outDir, url], {
-      env: { ...env, LUOPIAN_TEST_MODE: "corrupt" },
+test("CLI retains download fragments and replaces interrupted conversions for every format", (t) => {
+  for (const format of ["mp4", "mp4-silent", "mp3"]) {
+    const { env, outDir } = fixture(t, piped("Saved | videos"));
+    const args = ["-f", format, "-o", outDir, url];
+    const interrupted = runCli(args, {
+      env: { ...env, LUOPIAN_TEST_MODE: "interrupted-conversion" },
     });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /complete file in the requested format/i);
-    assert.deepEqual(readdirSync(outDir), []);
-  },
-);
+    assert.equal(interrupted.status, 1);
+    assert.equal(readdirSync(outDir).length, 1);
+    assert.match(readdirSync(outDir)[0], /^\.luopian-resume-/);
+    const filename = format === "mp3" ? "example.mp3" : "example.mp4";
+    writeFileSync(path.join(outDir, filename), "previous download");
+
+    const recovered = runCli(args, { env: { ...env, LUOPIAN_TEST_MODE: "resume" } });
+    assert.equal(recovered.status, 0, recovered.stderr);
+    const recoveredName = filename.replace(/\.(mp3|mp4)$/, " (1).$1");
+    assert.deepEqual(readdirSync(outDir).sort(), [recoveredName, filename]);
+    assert.equal(readFileSync(path.join(outDir, filename), "utf8"), "previous download");
+    assert.equal(readFileSync(path.join(outDir, recoveredName), "utf8"), "sample video bytes");
+  }
+});
+
+test("CLI rejects a completed path that fails media validation", (t) => {
+  const { env, outDir } = fixture(t);
+  const result = runCli(["-f", "mp3", "-o", outDir, url], {
+    env: { ...env, LUOPIAN_TEST_MODE: "corrupt" },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /complete file in the requested format/i);
+  assert.deepEqual(readdirSync(outDir), []);
+});
 
 test(
   "Cancelling the CLI terminates downloader subprocesses and removes silent staging files",
-  { skip: process.platform === "win32", timeout: 10000 },
+  // Windows has no SIGTERM for console programs. taskkill covers the tree there.
+  { skip: windows ? "uses POSIX signals" : false, timeout: 10000 },
   async (t) => {
     const { env, outDir } = fixture(t);
     const child = spawn(process.execPath, [cli, "-f", "mp4-silent", "-o", outDir, url], {
@@ -352,55 +331,46 @@ test("CLI rejects unsupported output formats", () => {
   assert.match(result.stderr, /mp4, mp4-silent or mp3/i);
 });
 
-test(
-  "CLI doctor fails when a required tool cannot run",
-  {
-    skip: process.platform === "win32",
-  },
-  (t) => {
-    const { env, outDir } = fixture(t);
-    const good = runCli(["doctor"], { env });
-    assert.equal(good.status, 0, good.stderr);
-    assert.match(good.stdout, /yt-dlp test version/);
-    const failed = runCli(["doctor"], {
-      env: { ...env, LUOPIAN_YTDLP: path.join(outDir, "missing") },
-    });
-    assert.equal(failed.status, 1);
-    assert.match(failed.stderr, /could not run yt-dlp/i);
-    const missingCurl = runCli(["doctor"], {
-      env: { ...env, LUOPIAN_CURL: path.join(outDir, "missing-curl") },
-    });
-    assert.equal(missingCurl.status, 1);
-    assert.match(missingCurl.stderr, /could not run curl/i);
-    const missingAria = runCli(["doctor"], {
-      env: { ...env, LUOPIAN_ARIA2: path.join(outDir, "missing-aria2") },
-    });
-    assert.equal(missingAria.status, 0, missingAria.stderr);
-    assert.match(missingAria.stderr, /could not run aria2c/i);
-  },
-);
+test("CLI doctor fails when a required tool cannot run", (t) => {
+  const { env, outDir } = fixture(t);
+  const good = runCli(["doctor"], { env });
+  assert.equal(good.status, 0, good.stderr);
+  assert.match(good.stdout, /yt-dlp test version/);
+  const failed = runCli(["doctor"], {
+    env: { ...env, LUOPIAN_YTDLP: path.join(outDir, "missing") },
+  });
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /could not run yt-dlp/i);
+  const missingCurl = runCli(["doctor"], {
+    env: { ...env, LUOPIAN_CURL: path.join(outDir, "missing-curl") },
+  });
+  assert.equal(missingCurl.status, 1);
+  assert.match(missingCurl.stderr, /could not run curl/i);
+  const missingAria = runCli(["doctor"], {
+    env: { ...env, LUOPIAN_ARIA2: path.join(outDir, "missing-aria2") },
+  });
+  assert.equal(missingAria.status, 0, missingAria.stderr);
+  assert.match(missingAria.stderr, /could not run aria2c/i);
+});
 
-test(
-  "CLI keeps finished format streams from an interrupted download",
-  { skip: process.platform === "win32" },
-  (t) => {
-    const { env, outDir } = fixture(t);
-    const args = ["-o", outDir, url];
-    const interrupted = runCli(args, { env: { ...env, LUOPIAN_TEST_MODE: "interrupted-format" } });
-    assert.equal(interrupted.status, 1);
-    const [checkpoint] = readdirSync(outDir);
-    assert.match(checkpoint, /^\.luopian-resume-/);
-    assert.deepEqual(readdirSync(path.join(outDir, checkpoint)), ["example.f137.mp4"]);
+test("CLI keeps finished format streams from an interrupted download", (t) => {
+  const { env, outDir } = fixture(t);
+  const args = ["-o", outDir, url];
+  const interrupted = runCli(args, { env: { ...env, LUOPIAN_TEST_MODE: "interrupted-format" } });
+  assert.equal(interrupted.status, 1);
+  const [checkpoint] = readdirSync(outDir);
+  assert.match(checkpoint, /^\.luopian-resume-/);
+  assert.deepEqual(readdirSync(path.join(outDir, checkpoint)), ["example.f137.mp4"]);
 
-    const resumed = runCli(args, { env: { ...env, LUOPIAN_TEST_MODE: "resume-format" } });
-    assert.equal(resumed.status, 0, resumed.stderr);
-    assert.deepEqual(readdirSync(outDir), ["example.mp4"]);
-  },
-);
+  const resumed = runCli(args, { env: { ...env, LUOPIAN_TEST_MODE: "resume-format" } });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.deepEqual(readdirSync(outDir), ["example.mp4"]);
+});
 
 test(
   "CLI removes abandoned checkpoints by age and total size, but not live ones",
-  { skip: process.platform === "win32" },
+  // NTFS allocates the 12 GiB size-cap fixture instead of keeping it sparse.
+  { skip: windows ? "needs sparse files" : false },
   (t) => {
     const { env, outDir } = fixture(t);
     mkdirSync(outDir, { recursive: true });
@@ -430,3 +400,31 @@ test(
     assert.deepEqual(readdirSync(outDir).sort(), [name("resume", "d"), live, "keep.mp4"].sort());
   },
 );
+
+test("CLI checks each format's streams and allows MP4 sources without audio", (t) => {
+  const expected = {
+    mp4: ["-map", "0:V:0", "-map", "0:a:0?"],
+    "mp4-silent": ["-map", "0:V:0"],
+    mp3: ["-map", "0:a:0"],
+  };
+  for (const [format, maps] of Object.entries(expected)) {
+    const { argsFile, env, outDir } = fixture(t);
+    const result = runCli(["-f", format, "-o", outDir, url], { env });
+    assert.equal(result.status, 0, result.stderr);
+    const args = JSON.parse(readFileSync(argsFile + ".ffmpeg", "utf8"));
+    const used = args.flatMap((arg, index) => (arg === "-map" ? ["-map", args[index + 1]] : []));
+    assert.deepEqual(used, maps, format);
+  }
+});
+
+test("doctor names only the required tools that are missing", (t) => {
+  const { env } = fixture(t);
+  const result = runCli(["doctor"], {
+    env: { ...env, LUOPIAN_CURL: path.join(tmpdir(), "luopian-missing-curl") },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /yt-dlp test version/);
+  assert.match(result.stdout, /ffmpeg test version/);
+  assert.match(result.stderr, /Install or update curl, then run luopian doctor again/);
+  assert.doesNotMatch(result.stderr, /yt-dlp and ffmpeg/);
+});

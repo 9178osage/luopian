@@ -21,7 +21,10 @@ jobs:
       - run: npm test
       - run: npm run typecheck
       - run: npm run lint
+      # dist:win checks dist/desktop for a CSP and no external scripts before packaging.
       - run: npm run dist:win -- --publish never
+      - name: Check the packaged runtime
+        run: node scripts/desktop-bundle-check.mjs release/win-unpacked/resources/luopian
       - name: Check the installer exists
         shell: pwsh
         run: |

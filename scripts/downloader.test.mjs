@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
@@ -14,7 +14,6 @@ import { guardStudioMutation, readDownloadRequest } from "../src/lib/downloader/
 
 const exec = promisify(execFile);
 const engineUrl = new URL("../src/lib/downloader/engine.server.ts", import.meta.url).href;
-const windows = process.platform === "win32";
 const good = "AbCdEf01234";
 const failure = "Fail0123456";
 const ambiguous = "Ambi0123456";
@@ -25,8 +24,11 @@ const interrupted = "Part0123456";
 const audioVideo = "Aud01234567";
 const silentVideo = "Sil01234567";
 const wrongOutput = "Wrong012345";
+const cutMerge = "Merge012345";
+const cutOff = "CutOff01234";
 const biliId = "BV1xx411c7mD";
 const biliPart = `https://www.bilibili.com/video/${biliId}?p=2`;
+const biliHanging = `https://www.bilibili.com/video/${biliId}?p=3`;
 const largeBytes = 2 * 1024 ** 3 + 1;
 const ampleDisk = { bavail: 1_000_000n, bsize: 4096n };
 const lowDisk = { bavail: 100_000n, bsize: 4096n };
@@ -40,13 +42,24 @@ let root;
 let unknownDirs;
 let expired;
 
-const fixture = `#!/usr/bin/env node
-import { readFile, rename, truncate, writeFile } from "node:fs/promises";
+// One Node script stands in for yt-dlp and FFmpeg. The engine runs .mjs tools
+// with Node, so the same fixture works on Windows.
+const fixture = `import { existsSync } from "node:fs";
+import { appendFile, open, readFile, rename, rm, truncate, writeFile } from "node:fs/promises";
 import path from "node:path";
 const args = process.argv.slice(2);
 if (args.length === 1) {
   console.log("2026.11.14");
   process.exit(0);
+}
+if (args[0] === "-nostdin") {
+  // The finished-file check: reject files the fixture wrote as cut off.
+  const input = args[args.indexOf("-i") + 1];
+  await appendFile(path.join(path.dirname(process.argv[1]), "verified.log"), path.basename(input) + "\\n");
+  const file = await open(input);
+  const { buffer } = await file.read({ buffer: Buffer.alloc(7), position: 0 });
+  await file.close();
+  process.exit(buffer.toString() === "cut-off" ? 1 : 0);
 }
 if (!args.includes("--ignore-config") || !args.includes("--no-playlist")) {
   console.error("ERROR: Expected a single video");
@@ -54,7 +67,7 @@ if (!args.includes("--ignore-config") || !args.includes("--no-playlist")) {
 }
 const dir = args[args.indexOf("-P") + 1];
 const url = new URL(args.at(-1));
-if (url.hostname === "www.bilibili.com" && (url.href !== "${biliPart}" || args.includes("--remote-components"))) {
+if (url.hostname === "www.bilibili.com" && (![${JSON.stringify(biliPart)}, ${JSON.stringify(biliHanging)}].includes(url.href) || args.includes("--remote-components"))) {
   console.error("ERROR: Expected the original Bilibili part without YouTube-specific flags");
   process.exit(7);
 }
@@ -72,7 +85,7 @@ if (id === "${silentVideo}" &&
 }
 const extension = id === "${wrongOutput}" ? "webm" : audioFormat === "mp3" ? "mp3" : "mp4";
 const output = path.join(dir, "片段 [" + id + "]." + extension);
-if (id === "${hanging}") {
+if (id === "${hanging}" || url.href === "${biliHanging}") {
   await writeFile(output + ".part", "partial");
   process.on("SIGTERM", () => setTimeout(() => process.exit(1), 180));
   console.log("luopian-progress:42%|4 MiB/s|00:01");
@@ -82,6 +95,24 @@ if (id === "${hanging}") {
   console.error("Error writing trailer: No space left on device");
   console.error("ERROR: Postprocessing failed");
   process.exitCode = 1;
+} else if (id === "${cutMerge}") {
+  // yt-dlp reports an existing file under the final name as already downloaded.
+  const stream = path.join(dir, "片段 [" + id + "].f137.mp4");
+  if (existsSync(output) && args.includes("--continue")) {
+    console.log("luopian-file:" + JSON.stringify(output));
+  } else if (existsSync(stream)) {
+    await writeFile(output, "synthetic video");
+    await rm(stream);
+    console.log("luopian-file:" + JSON.stringify(output));
+  } else {
+    await writeFile(stream, "finished stream");
+    await writeFile(output, "cut-off merge");
+    console.error("ERROR: Postprocessing: Conversion failed!");
+    process.exitCode = 1;
+  }
+} else if (id === "${cutOff}") {
+  await writeFile(output, "cut-off video");
+  console.log("luopian-file:" + JSON.stringify(output));
 } else if (id === "${interrupted}") {
   const partial = output + ".part";
   const checkpoint = await readFile(partial, "utf8").catch(() => null);
@@ -111,7 +142,6 @@ if (id === "${hanging}") {
 `;
 
 before(async () => {
-  if (windows) return;
   temp = await mkdtemp(path.join(os.tmpdir(), "luopian-downloader-test-"));
   root = path.join(temp, "jobs");
   await mkdir(root);
@@ -168,9 +198,10 @@ after(async () => {
   if (temp) await rm(temp, { recursive: true, force: true });
 });
 
-function portable(testName, fn) {
-  test(testName, { skip: windows ? "uses an executable Node fixture on Unix" : false }, fn);
-}
+// Every engine test runs on Windows too, now that the fixture is a Node script,
+// except the few that depend on POSIX signals or sparse files.
+const portable = test;
+const windows = process.platform === "win32";
 
 function mockDisk(t, check) {
   const mocked = t.mock.method(fs, "statfs", check);
@@ -201,16 +232,31 @@ portable("only owned and expired jobs are pruned", async () => {
   }
 });
 
-portable("server holds a single download slot through startup and cancellation", async () => {
+portable("server holds a single download slot through startup", async () => {
   const pending = engine.startJob(input(hanging));
   await assert.rejects(engine.startJob(input(good)), { status: 409 });
   const job = await pending;
   await waitFor(job, (item) => item.percent === 42);
-  assert.equal((await engine.cancelJob(job.id)).status, "canceling");
-  await assert.rejects(engine.startJob(input(good)), { status: 409 });
+  await engine.cancelJob(job.id);
   await waitFor(job, (item) => item.status === "canceled");
-  assert.equal((await engine.openJobFile(job.id)).status, 404);
 });
+
+test(
+  "server holds a single download slot while a download is canceling",
+  {
+    // The fixture keeps the canceling window open by delaying its exit after SIGTERM.
+    // taskkill /F on Windows ends it at once, so the window cannot be held there.
+    skip: windows ? "needs a POSIX SIGTERM handler to hold the canceling window" : false,
+  },
+  async () => {
+    const job = await engine.startJob(input(hanging));
+    await waitFor(job, (item) => item.percent === 42);
+    assert.equal((await engine.cancelJob(job.id)).status, "canceling");
+    await assert.rejects(engine.startJob(input(good)), { status: 409 });
+    await waitFor(job, (item) => item.status === "canceled");
+    assert.equal((await engine.openJobFile(job.id)).status, 404);
+  },
+);
 
 portable("batches wait in FIFO order and queued jobs can be canceled", async (t) => {
   mockDisk(t, async () => ampleDisk);
@@ -414,17 +460,24 @@ portable("desktop stops and clears a download when free space drops", async (t) 
   assert.equal((await engine.openJobFile(job.id)).status, 404);
 });
 
-portable("a desktop file over 2 GiB can be saved when the volume has free space", async (t) => {
-  mockDisk(t, async () => ampleDisk);
-  const job = await engine.startJob(input(largeVideo));
-  const completed = await waitFor(job, (item) => item.status !== "running");
-  assert.equal(completed.status, "done");
-  assert.equal(completed.bytes, largeBytes);
-  const response = await engine.openJobFile(job.id);
-  assert.equal(response.status, 200);
-  assert.equal(response.headers.get("content-length"), String(largeBytes));
-  await response.body.cancel();
-});
+test(
+  "a desktop file over 2 GiB can be saved when the volume has free space",
+  {
+    // NTFS does not make sparse files with truncate, so this would write 2 GiB.
+    skip: windows ? "needs sparse files" : false,
+  },
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const job = await engine.startJob(input(largeVideo));
+    const completed = await waitFor(job, (item) => item.status !== "running");
+    assert.equal(completed.status, "done");
+    assert.equal(completed.bytes, largeBytes);
+    const response = await engine.openJobFile(job.id);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-length"), String(largeBytes));
+    await response.body.cancel();
+  },
+);
 
 portable("desktop preserves the disk write error when postprocessing also fails", async (t) => {
   mockDisk(t, async () => ampleDisk);
@@ -527,6 +580,9 @@ portable("new jobs reject unexpected containers and invalid formats", async (t) 
   assert.equal(failed.status, "error");
   assert.match(failed.error, /selected format/);
   assert.equal((await engine.openJobFile(job.id)).status, 404);
+  // A file with the wrong container is rejected before FFmpeg is started on it.
+  const verified = await readFile(path.join(temp, "verified.log"), "utf8").catch(() => "");
+  assert.doesNotMatch(verified, new RegExp(wrongOutput));
 });
 
 portable(
@@ -866,4 +922,92 @@ const exists = await access(${JSON.stringify(path.join(directory, id))}).then(()
 console.log(JSON.stringify({ listed, exists }));`,
   );
   assert.deepEqual(JSON.parse(stdout), { listed: 1, exists: false });
+});
+
+portable("resuming a video discards a cut-off file left under its final name", async (t) => {
+  mockDisk(t, async () => ampleDisk);
+  const started = await engine.startJob(input(cutMerge));
+  const failed = await waitFor(started, (job) => job.status === "error");
+  assert.equal(failed.resumable, true);
+  const retried = await engine.retryJob(started.id, "en");
+  const done = await waitFor(retried, (job) => job.status !== "queued" && job.status !== "running");
+  assert.equal(done.status, "done", done.error);
+  assert.equal(await (await engine.openJobFile(done.id)).text(), "synthetic video");
+});
+
+portable("a downloaded video that fails the finished-file check is not published", async (t) => {
+  mockDisk(t, async () => ampleDisk);
+  const job = await engine.startJob(input(cutOff));
+  const failed = await waitFor(job, (item) => item.status !== "running");
+  assert.equal(failed.status, "error");
+  assert.match(failed.error, /complete file/);
+  assert.equal((await engine.openJobFile(job.id)).status, 404);
+});
+
+portable("a direct start waits for a queued job that began while it held the lock", async (t) => {
+  mockDisk(t, async () => ampleDisk);
+  const redirect = Promise.withResolvers();
+  const fetched = t.mock.method(globalThis, "fetch", () => redirect.promise);
+  const [queued] = await engine.enqueueJobs({ urls: ["https://b23.tv/race01"], lang: "en" });
+  // The queue has taken the lock and is resolving the short link.
+  for (let attempt = 0; fetched.mock.callCount() === 0 && attempt < 200; attempt++) {
+    await sleep(10);
+  }
+  assert.equal(fetched.mock.callCount(), 1);
+  const direct = engine.startJob(input(good));
+  redirect.resolve(new Response(null, { status: 302, headers: { Location: biliHanging } }));
+  await assert.rejects(direct, { status: 409 });
+  const running = await waitFor(queued, (item) => item.percent === 42);
+  assert.equal(running.url, biliHanging);
+  assert.equal((await engine.listJobs()).filter((job) => job.status === "running").length, 1);
+  await engine.cancelJob(queued.id);
+  await waitFor(queued, (item) => item.status === "canceled");
+});
+
+portable("the single desktop instance recovers jobs whose owner PID was reused", async (t) => {
+  // Any live process that is not the service stands in for a reused PID.
+  const stranger = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+  });
+  t.after(() => stranger.kill());
+  const directory = await mkdtemp(path.join(temp, "reused-pid-"));
+  const now = Date.now();
+  const running = randomUUID();
+  const queued = randomUUID();
+  const base = {
+    schema: 1,
+    ownerPid: stranger.pid,
+    locale: "en",
+    finishedAt: null,
+  };
+  const view = { ...input(good), percent: null, speed: null, eta: null };
+  const fields = { filename: null, bytes: null, error: null, startedAt: now };
+  await saveManifest(directory, running, {
+    ...base,
+    view: { ...view, ...fields, id: running, status: "running" },
+  });
+  await saveManifest(directory, queued, {
+    ...base,
+    queueOrder: 1,
+    view: { ...view, ...fields, id: queued, status: "queued", url: video(hanging) },
+  });
+  const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+console.log(JSON.stringify(jobs.map((job) => [job.id, job.status])));
+await engine.shutdownDownloads();`;
+
+  const shared = await restoreIn(directory, script);
+  assert.deepEqual(JSON.parse(shared.stdout), []);
+
+  const { stdout } = await exec(
+    process.execPath,
+    ["--experimental-strip-types", "--input-type=module", "-e", script],
+    {
+      env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+      timeout: 15000,
+    },
+  );
+  const recovered = new Map(JSON.parse(stdout));
+  assert.equal(recovered.get(running), "error");
+  assert.ok(["queued", "running"].includes(recovered.get(queued)), stdout);
 });

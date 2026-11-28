@@ -639,3 +639,201 @@ test(
     assert.deepEqual((await readdir(server.directory)).sort(), ["transfer.json.tmp"]);
   },
 );
+
+test("shortened file names are checked again for reserved and staging names", () => {
+  const spaces = " ".repeat(200);
+  assert.equal(safeFilename(`CON${spaces}.txt`), "_CON.txt");
+  assert.equal(safeFilename(`transfer${spaces}.part`), "download");
+  assert.equal(safeFilename(`.${spaces}.txt`), "download.txt");
+  for (const name of [`CON${spaces}.txt`, `aux${"　".repeat(80)}.zip`, "a".repeat(300) + ".zip"]) {
+    const safe = safeFilename(name);
+    assert.ok(Buffer.byteLength(safe) <= 180, safe);
+    assert.equal(safeFilename(safe), safe);
+  }
+});
+
+test(
+  "a response header cannot replace the URL that scopes a curl checkpoint",
+  { skip: curlMissing },
+  async (t) => {
+    for (const forged of ["https://attacker.example/other", "http://["]) {
+      const complete = Buffer.concat([Buffer.alloc(64 * 1024, 7), Buffer.alloc(64 * 1024, 8)]);
+      const ranges = [];
+      let hit = 0;
+      const server = await fixture(t, (req, res) => {
+        res.setHeader("luopian-url", forged);
+        res.setHeader("ETag", '"scoped"');
+        if (hit++ === 0) {
+          res.setHeader("Content-Length", complete.length);
+          res.write(complete.subarray(0, 64 * 1024));
+          setTimeout(() => res.destroy(), 45);
+          return;
+        }
+        const offset = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1]);
+        ranges.push(offset);
+        res.writeHead(206, {
+          "Content-Range": `bytes ${offset}-${complete.length - 1}/${complete.length}`,
+          "Content-Length": complete.length - offset,
+        });
+        res.end(complete.subarray(offset));
+      });
+      if (!server) return;
+      await assert.rejects(downloadDirectFile(server), { kind: "transfer" });
+      const result = await downloadDirectFile(server);
+      assert.deepEqual(await readFile(result.part), complete);
+      assert.deepEqual(ranges, [64 * 1024], forged);
+    }
+  },
+);
+
+test(
+  "curl stops a resumed response from a different version before downloading it",
+  { skip: curlMissing },
+  async (t) => {
+    const offset = 64 * 1024;
+    const complete = Buffer.alloc(512 * 1024, 66);
+    const requests = [];
+    let changedFinished = null;
+    const server = await fixture(t, async (req, res) => {
+      requests.push(req.headers.range ?? null);
+      res.setHeader("ETag", requests.length === 1 ? '"old"' : '"new"');
+      if (requests.length === 1) {
+        res.setHeader("Content-Length", complete.length);
+        res.write(Buffer.alloc(offset, 1));
+        setTimeout(() => res.destroy(), 45);
+        return;
+      }
+      if (req.headers.range) {
+        // This server ignores If-Range and keeps sending the new file's remainder.
+        res.on("close", () => (changedFinished = res.writableFinished));
+        res.writeHead(206, {
+          "Content-Range": `bytes ${offset}-${complete.length - 1}/${complete.length}`,
+          "Content-Length": complete.length - offset,
+        });
+        for (let start = offset; start < complete.length && !res.destroyed; start += 16 * 1024) {
+          res.write(complete.subarray(start, start + 16 * 1024));
+          await sleep(25);
+        }
+        res.end();
+        return;
+      }
+      res.setHeader("Content-Length", complete.length);
+      res.end(complete);
+    });
+    if (!server) return;
+    await assert.rejects(downloadDirectFile(server), { kind: "transfer" });
+    const result = await downloadDirectFile(server);
+    assert.deepEqual(await readFile(result.part), complete);
+    assert.deepEqual(requests, [null, `bytes=${offset}-`, null]);
+    assert.equal(changedFinished, false);
+  },
+);
+
+test(
+  "a malformed redirect location fails the transfer instead of throwing",
+  { skip: curlMissing },
+  async (t) => {
+    const server = await fixture(t, (_req, res) => {
+      res.writeHead(302, { Location: "http://[" }).end();
+    });
+    if (!server) return;
+    await assert.rejects(downloadDirectFile(server), { kind: "transfer" });
+    assert.equal(await hasDirectCheckpoint(server.directory, server.url), false);
+  },
+);
+
+for (const headStatus of [503, 302, 404, 405]) {
+  test(
+    `aria2 handles a HEAD ${headStatus} after an interrupted download`,
+    { skip: curlMissing || !tools.aria2 || process.platform === "win32", timeout: 20000 },
+    async (t) => {
+      const mib = 1024 ** 2;
+      const complete = Buffer.alloc(12 * mib, 29);
+      const ranges = [];
+      let phase = "stall";
+      let firstWrite = 0;
+      const server = await fixture(t, async (req, res) => {
+        if (phase === "checking" && headStatus === 302) {
+          // The redirect target drops the connection, so the check never finishes.
+          if (req.url === "/moved") return req.socket.destroy();
+          return res.writeHead(302, { Location: "/moved" }).end();
+        }
+        if (phase === "checking" && req.method === "HEAD") return res.writeHead(headStatus).end();
+        if (phase === "checking" && headStatus !== 405) return res.writeHead(headStatus).end();
+        res.setHeader("Accept-Ranges", "bytes");
+        res.setHeader("ETag", '"steady"');
+        const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? "");
+        const start = range ? Number(range[1]) : 0;
+        const end = range?.[2] ? Number(range[2]) + 1 : complete.length;
+        if (range) {
+          res.statusCode = 206;
+          res.setHeader("Content-Range", `bytes ${start}-${end - 1}/${complete.length}`);
+        }
+        res.setHeader("Content-Length", end - start);
+        if (req.method === "HEAD") return res.end();
+        if (phase === "stall") {
+          // Send part of each range and then hang, like a connection that stopped moving.
+          res.write(complete.subarray(start, Math.min(end, start + 1.5 * mib)));
+          if (!firstWrite) firstWrite = Date.now();
+          return;
+        }
+        ranges.push(start);
+        for (let offset = start; offset < end && !res.destroyed; offset += 64 * 1024) {
+          res.write(complete.subarray(offset, Math.min(end, offset + 64 * 1024)));
+          await sleep(2);
+        }
+        res.end();
+      });
+      if (!server) return;
+      let writer;
+      const first = downloadDirectFile({
+        ...server,
+        aria2: tools.aria2,
+        onProcess: (child) => {
+          if (child && /aria2/.test(child.spawnfile)) writer = child;
+        },
+      });
+      const settled = first.then(
+        () => assert.fail("The interrupted download should not finish"),
+        (error) => error,
+      );
+      await waitForValue(async () => {
+        if (!writer || !firstWrite) return false;
+        const control = await stat(path.join(server.directory, "transfer.part.aria2")).catch(
+          () => null,
+        );
+        return control !== null && control.mtimeMs > firstWrite + 200;
+      });
+      writer.kill("SIGTERM");
+      await settled;
+      assert.equal(await hasDirectCheckpoint(server.directory, server.url), true);
+
+      phase = "checking";
+      if (headStatus === 405) {
+        // A server that refuses HEAD but serves GET is downloaded again with curl.
+        const result = await downloadDirectFile({ ...server, aria2: tools.aria2 });
+        assert.deepEqual(await readFile(result.part), complete);
+        assert.deepEqual(ranges, [0]);
+        return;
+      }
+      await assert.rejects(
+        downloadDirectFile({ ...server, aria2: tools.aria2 }),
+        headStatus === 404
+          ? { kind: "http", status: 404 }
+          : { kind: "transfer", status: headStatus === 503 ? 503 : undefined },
+      );
+      if (headStatus === 404) {
+        // A deleted file can never be completed, so its segments are discarded.
+        assert.equal(await hasDirectCheckpoint(server.directory, server.url), false);
+        assert.deepEqual(await readdir(server.directory), []);
+        return;
+      }
+      assert.equal(await hasDirectCheckpoint(server.directory, server.url), true);
+
+      phase = "serve";
+      const result = await downloadDirectFile({ ...server, aria2: tools.aria2 });
+      assert.deepEqual(await readFile(result.part), complete);
+      assert.ok(ranges.length > 0 && ranges.every((start) => start > 0), JSON.stringify(ranges));
+    },
+  );
+}

@@ -20,7 +20,7 @@ import { parseArgs, promisify } from "node:util";
 
 import { detectLang, normalizeLang, saveLang } from "../cli/locale.mjs";
 import { messages } from "../cli/messages.mjs";
-import { brewPathEnv, resolveTools } from "../cli/tools.mjs";
+import { brewPathEnv, resolveTools, toolCommand } from "../cli/tools.mjs";
 import {
   downloadDirectFile,
   FileDownloadError,
@@ -36,6 +36,7 @@ import {
   normalizeVideoUrl,
   outputExtension,
   resolveVideoUrl,
+  verifyArgs,
   videoArgs,
   videoFilename,
 } from "../shared/video.mjs";
@@ -96,7 +97,13 @@ async function readStdinUrl() {
 }
 
 async function readToolVersion(bin, args, env) {
-  const result = await exec(bin, args, { env, timeout: 8000, windowsHide: true, maxBuffer: 65536 });
+  const tool = toolCommand(bin, args);
+  const result = await exec(tool.command, tool.args, {
+    env,
+    timeout: 8000,
+    windowsHide: true,
+    maxBuffer: 65536,
+  });
   return result.stdout.trim().split(/\r?\n/, 1)[0] || result.stderr.trim().split(/\r?\n/, 1)[0];
 }
 
@@ -119,8 +126,13 @@ async function doctor() {
     if (result.status === "fulfilled") console.log(`  ✓ ${name} · ${result.value} · ${bin}`);
     else console.error(`  ✗ ${copy.toolMissing(name)} (${bin})`);
   });
-  if (results.slice(0, required.length).some((result) => result.status === "rejected")) {
-    console.error(copy.toolInstall);
+  if (!tools.aria2) console.log(`  · ${copy.aria2Optional}`);
+  // Name only the tools that failed, so a missing curl is not reported as yt-dlp or ffmpeg.
+  const missing = results
+    .slice(0, required.length)
+    .flatMap((result, index) => (result.status === "rejected" ? [required[index][0]] : []));
+  if (missing.length) {
+    console.error(copy.doctorInstall(missing.join(copy.listSeparator)));
     process.exitCode = 1;
   }
 }
@@ -205,7 +217,8 @@ async function withInterrupt(action, recordWriter) {
 function runMediaTool(name, bin, args, env, cwd, { onProcess, checkActive }) {
   checkActive();
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, {
+    const tool = toolCommand(bin, args);
+    const child = spawn(tool.command, tool.args, {
       cwd,
       env,
       stdio: ["ignore", "inherit", "inherit"],
@@ -509,25 +522,7 @@ async function download(url, quality, output, out) {
             await runMediaTool(
               "ffmpeg",
               tools.ffmpeg,
-              [
-                "-nostdin",
-                "-v",
-                "error",
-                "-xerror",
-                "-f",
-                outputExtension(output),
-                "-protocol_whitelist",
-                "file",
-                "-i",
-                file,
-                ...(output === "mp3" ? [] : ["-map", "0:V:0"]),
-                ...(output === "mp4-silent" ? [] : ["-map", "0:a:0"]),
-                "-c",
-                "copy",
-                "-f",
-                "null",
-                "-",
-              ],
+              verifyArgs(file, output),
               env,
               directory,
               controls,

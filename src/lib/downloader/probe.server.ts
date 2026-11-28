@@ -1,9 +1,9 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import { stripVTControlCharacters } from "node:util";
 
 import { normalizeVideoUrl, resolveVideoUrl, videoArgs } from "../../../shared/video.mjs";
 import type { Locale } from "../i18n.ts";
-import { DownloadError, getTools } from "./engine.server.ts";
+import { DownloadError, getTools, stopProcess } from "./engine.server.ts";
 import { downloadMessages } from "./messages.ts";
 
 export type VideoPreview = {
@@ -32,8 +32,84 @@ const descriptions = {
   },
 };
 
-const exec = promisify(execFile);
 let activePreviews = 0;
+
+class ProbeFailure extends Error {
+  readonly detail: string | null;
+
+  constructor(detail: string | null) {
+    super(detail ?? "yt-dlp failed");
+    this.detail = detail;
+  }
+}
+
+// Runs yt-dlp in its own process group, so a timeout or a closed window also
+// stops the helpers it started.
+function runProbe(command: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  return new Promise<string>((resolve, reject) => {
+    signal.throwIfAborted();
+    const windows = process.platform === "win32";
+    const child = spawn(command, args, {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: !windows,
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    let overflow = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    const abort = () => {
+      stopProcess(child);
+      if (!windows && !killTimer) {
+        killTimer = setTimeout(() => stopProcess(child, "SIGKILL"), 1200);
+        killTimer.unref();
+      }
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+      if (stdout.length > 512 * 1024 && !overflow) {
+        overflow = true;
+        abort();
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-8192);
+    });
+    child.once("error", (error) => {
+      signal.removeEventListener("abort", abort);
+      reject(error);
+    });
+    child.once("close", (code) => {
+      signal.removeEventListener("abort", abort);
+      if (killTimer) {
+        // yt-dlp exited, but a helper that ignored SIGTERM may still hold the group.
+        clearTimeout(killTimer);
+        stopProcess(child, "SIGKILL");
+      }
+      if (signal.aborted) reject(signal.reason);
+      else if (code === 0 && !overflow) resolve(stdout);
+      else {
+        const detail = stderr
+          .split(/\r?\n/)
+          .map((line) => stripVTControlCharacters(line).trim())
+          .filter((line) => /^ERROR:/i.test(line))
+          .at(-1);
+        reject(new ProbeFailure(detail?.replace(/^ERROR:\s*/i, "").slice(0, 320) ?? null));
+      }
+    });
+  });
+}
+
+// The same categories as a failed download, so the preview names the actual problem.
+function explainProbeFailure(detail: string | null, locale: Locale) {
+  const messages = downloadMessages(locale);
+  if (!detail) return descriptions[locale].failed;
+  if (/sign[ -]?in|log[ -]?in|confirm you.re not a bot/i.test(detail)) return messages.restricted;
+  if (/unavailable|private video|removed/i.test(detail)) return messages.unavailable;
+  return descriptions[locale].failed;
+}
 
 function coverUrl(value: unknown, bilibili: boolean): string | null {
   if (typeof value !== "string" || value.length > 2048) return null;
@@ -117,8 +193,8 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
 
     const url = new URL(resolved);
     const bilibili = url.hostname === "www.bilibili.com";
-    const [{ stdout }, parts] = await Promise.all([
-      exec(
+    const [stdout, parts] = await Promise.all([
+      runProbe(
         tools.command,
         [
           ...tools.prefix,
@@ -147,7 +223,8 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
           "--",
           resolved,
         ],
-        { env: tools.env, signal, maxBuffer: 512 * 1024, windowsHide: true },
+        tools.env,
+        signal,
       ),
       bilibili ? bilibiliParts(url, signal) : Promise.resolve([]),
     ]);
@@ -196,6 +273,12 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
   } catch (error) {
     if (error instanceof DownloadError) throw error;
     if (signal.aborted) throw new DownloadError(text.timeout, 504);
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new DownloadError(text.missing, 503);
+    }
+    if (error instanceof ProbeFailure) {
+      throw new DownloadError(explainProbeFailure(error.detail, locale), 502);
+    }
     throw new DownloadError(text.failed, 502);
   } finally {
     activePreviews--;

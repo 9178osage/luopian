@@ -2,6 +2,7 @@
 // page it serves: a CSP header, and no script loaded from another origin.
 import { fork } from "node:child_process";
 import { once } from "node:events";
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -73,7 +74,22 @@ export async function checkDesktopBundle(runtimeDir) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+/** Whether `entry` (process.argv[1]) names `modulePath`, through symlinks and drive-letter case. */
+export function isMainModule(entry, modulePath, platform = process.platform) {
+  if (!entry) return false;
+  const canonical = (/** @type {string} */ file) => {
+    let resolved = path.resolve(file);
+    try {
+      resolved = realpathSync.native(resolved);
+    } catch {
+      // A missing file keeps its resolved path.
+    }
+    return platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  return canonical(entry) === canonical(modulePath);
+}
+
+if (isMainModule(process.argv[1], fileURLToPath(import.meta.url))) {
   const runtimeDir = path.resolve(process.argv[2] ?? "dist/desktop");
   const problems = await checkDesktopBundle(runtimeDir);
   if (problems.length) {

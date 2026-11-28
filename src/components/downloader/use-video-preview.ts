@@ -1,13 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { VideoPreview } from "@/lib/downloader/probe.server";
-import type { Locale } from "@/lib/i18n";
+import { copy, type Locale } from "@/lib/i18n";
+
+class PreviewError extends Error {}
 
 export function useVideoPreview(locale: Locale) {
+  const fallback = copy(locale).cantPreview;
   const [result, setResult] = useState<{ requestUrl: string; details: VideoPreview } | null>(null);
   const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
+  // The server's explanation, or null when the preview has not failed.
+  const [failed, setFailed] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
+  // The failure text is in the previous language after a switch, so drop it.
+  const [failedLocale, setFailedLocale] = useState(locale);
+  if (failedLocale !== locale) {
+    setFailedLocale(locale);
+    setFailed(null);
+  }
 
   useEffect(() => () => request.current?.abort(), []);
 
@@ -16,7 +26,7 @@ export function useVideoPreview(locale: Locale) {
     request.current = null;
     setResult(null);
     setLoading(false);
-    setFailed(false);
+    setFailed(null);
   }
 
   async function load(url: string) {
@@ -24,7 +34,7 @@ export function useVideoPreview(locale: Locale) {
     const controller = new AbortController();
     request.current = controller;
     setLoading(true);
-    setFailed(false);
+    setFailed(null);
     try {
       const response = await fetch("/api/probe", {
         method: "POST",
@@ -32,11 +42,15 @@ export function useVideoPreview(locale: Locale) {
         body: JSON.stringify({ url, lang: locale }),
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
       });
-      if (!response.ok) throw new Error(String(response.status));
+      if (!response.ok) {
+        const data = (await response.json().catch(() => null)) as { error?: unknown } | null;
+        throw new PreviewError(typeof data?.error === "string" ? data.error : "");
+      }
       const details: VideoPreview = await response.json();
       if (!controller.signal.aborted) setResult({ requestUrl: url, details });
-    } catch {
-      if (!controller.signal.aborted) setFailed(true);
+    } catch (error) {
+      if (!controller.signal.aborted)
+        setFailed(error instanceof PreviewError && error.message ? error.message : fallback);
     } finally {
       if (!controller.signal.aborted) {
         request.current = null;

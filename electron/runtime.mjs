@@ -1,0 +1,29 @@
+// Small helpers for the Electron main process, kept free of Electron imports so
+// they can be tested with Node.
+import { rename, rm, stat } from "node:fs/promises";
+
+/** Parses a URL from the renderer or a request without throwing on malformed input. */
+export function parseUrl(value) {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Moves a log over `limit` bytes to `<file>.1`, replacing the previous one, so
+ * a long-lived install keeps at most two logs.
+ * @param {string} file @param {number} limit
+ */
+export async function rotateLog(file, limit) {
+  const size = await stat(file).then(
+    (details) => details.size,
+    () => 0,
+  );
+  if (size <= limit) return false;
+  const previous = `${file}.1`;
+  await rm(previous, { force: true });
+  await rename(file, previous);
+  return true;
+}

@@ -187,6 +187,34 @@ export function videoFilename(output, quality) {
   return VIDEO_FILENAME.replace(".%(ext)s", `${mode}${resolution}.%(ext)s`);
 }
 
+/**
+ * FFmpeg arguments that read every packet of a finished file without writing
+ * anything. A file cut short during a merge or conversion fails this check.
+ * MP4 with sound accepts a source that has no audio stream at all.
+ * @param {string} file @param {Output} [output]
+ */
+export function verifyArgs(file, output = "mp4") {
+  return [
+    "-nostdin",
+    "-v",
+    "error",
+    "-xerror",
+    "-f",
+    outputExtension(output),
+    "-protocol_whitelist",
+    "file",
+    "-i",
+    file,
+    ...(output === "mp3" ? ["-map", "0:a:0"] : ["-map", "0:V:0"]),
+    ...(output === "mp4" ? ["-map", "0:a:0?"] : []),
+    "-c",
+    "copy",
+    "-f",
+    "null",
+    "-",
+  ];
+}
+
 /** @param {{ url: string, quality: Quality, ffmpeg: string | null, nodeBin: string | null, output?: Output }} options */
 export function videoArgs({ url, quality, ffmpeg, nodeBin, output = "mp4" }) {
   const limit = quality === "hd1080" ? "[height<=1080]" : "";

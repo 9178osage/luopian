@@ -119,8 +119,11 @@ export function DownloadRow({
           <div
             className="h-1 overflow-hidden rounded-full bg-subtle"
             role="progressbar"
-            aria-label={text.status[job.status]}
-            aria-valuenow={job.percent ?? undefined}
+            aria-label={`${text.status[job.status]} · ${title}`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={job.percent == null ? undefined : Math.floor(job.percent)}
+            aria-valuetext={stats || text.status[job.status]}
           >
             <div
               className={cn("h-full bg-accent", job.percent == null && "indet-bar")}

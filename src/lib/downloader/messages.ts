@@ -36,6 +36,8 @@ const zh = {
   size: "任务文件超过 2 GiB，下载已停止。",
   timeout: "下载超时，请稍后重试。",
   interrupted: "上次下载在服务关闭时中断。",
+  previewFailed: "无法读取视频预览。请重试，或直接下载。",
+  engineFailed: "无法检查下载工具，请重试。",
 };
 
 const en: typeof zh = {
@@ -75,6 +77,8 @@ const en: typeof zh = {
   size: "The job exceeded 2 GiB, so the download stopped.",
   timeout: "The download timed out. Try again later.",
   interrupted: "The download was interrupted when the service stopped.",
+  previewFailed: "Couldn’t preview this video. Try again or start the download directly.",
+  engineFailed: "The download tools could not be checked. Try again.",
 };
 
 export function downloadMessages(locale: Locale) {

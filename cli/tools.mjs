@@ -104,6 +104,17 @@ function toolOverride(value) {
   return path.basename(value) === value ? (which(value) ?? value) : path.resolve(value);
 }
 
+/**
+ * A tool set to a Node script (`LUOPIAN_YTDLP=fake.mjs`) runs with this Node
+ * executable, so the same stand-in works on Windows without a shell.
+ * @param {string} bin @param {string[]} args
+ */
+export function toolCommand(bin, args) {
+  return /\.[cm]?js$/i.test(bin)
+    ? { command: process.execPath, args: [bin, ...args] }
+    : { command: bin, args };
+}
+
 export function resolveTools() {
   const ffmpeg = toolOverride(process.env.LUOPIAN_FFMPEG) ?? findTool("ffmpeg") ?? "ffmpeg";
   const ytdlp = toolOverride(process.env.LUOPIAN_YTDLP) ?? findTool("yt-dlp") ?? "yt-dlp";

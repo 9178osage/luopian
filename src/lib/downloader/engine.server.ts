@@ -17,7 +17,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { promisify, stripVTControlCharacters } from "node:util";
 
-import { brewPathEnv, resolveTools } from "../../../cli/tools.mjs";
+import { brewPathEnv, resolveTools, toolCommand } from "../../../cli/tools.mjs";
 import { processIsAlive } from "../../../shared/process-lifetime.mjs";
 import {
   downloadDirectFile,
@@ -34,6 +34,7 @@ import {
   normalizeVideoUrl,
   outputExtension,
   resolveVideoUrl,
+  verifyArgs,
   videoArgs,
   videoFilename,
   type Output,
@@ -45,6 +46,8 @@ import type { EngineInfo, FileDownloader, JobView } from "./types.ts";
 
 const windows = process.platform === "win32";
 const desktop = process.env.LUOPIAN_DESKTOP === "1";
+// The Electron app holds a single-instance lock, so no other service can own a job.
+const singleInstance = desktop && process.env.LUOPIAN_SINGLE_INSTANCE === "1";
 const home = os.homedir();
 const root = path.resolve(
   process.env.LUOPIAN_ROOT ||
@@ -183,6 +186,13 @@ async function hasCheckpoint(job: Job) {
   } catch {
     return false;
   }
+}
+
+// A recorded owner PID can be reused by an unrelated process after a crash. When
+// this is the only service instance, a job from any other PID is abandoned.
+function ownerIsAlive(pid: number) {
+  if (pid === process.pid) return true;
+  return !singleInstance && processIsAlive(pid);
 }
 
 function createJob(saved: SavedJob, dir: string): Job {
@@ -348,11 +358,11 @@ async function loadJobs() {
     if (!saved) continue;
     const job = createJob(saved, dir);
     if (job.view.status === "queued") {
-      if (job.ownerPid !== process.pid && processIsAlive(job.ownerPid)) continue;
+      if (job.ownerPid !== process.pid && ownerIsAlive(job.ownerPid)) continue;
       job.ownerPid = process.pid;
       store.nextQueueOrder = Math.max(store.nextQueueOrder, job.queueOrder! + 1);
     } else if (job.finishedAt === null) {
-      if (processIsAlive(job.ownerPid)) continue;
+      if (ownerIsAlive(job.ownerPid)) continue;
       job.view = terminalView(job, "error", downloadMessages(job.locale).interrupted);
       if (await hasCheckpoint(job)) job.view.resumable = true;
       job.finishedAt = Math.max(job.view.startedAt, Date.now());
@@ -463,22 +473,26 @@ async function inspectTools(): Promise<ResolvedTools> {
     delete env.ELECTRON_RUN_AS_NODE;
   }
   const options = { env, timeout: 3500, maxBuffer: 64 * 1024, windowsHide: true };
-  const checkVersion = (bin: string, prefix: string[]) =>
-    exec(bin, [...prefix, "--version"], options)
+  const checkVersion = (bin: string, prefix: string[]) => {
+    const tool = toolCommand(bin, [...prefix, "--version"]);
+    return exec(tool.command, tool.args, options)
       .then(({ stdout }) => stdout.trim().split("\n", 1)[0]?.slice(0, 80) || null)
       .catch(() => null);
+  };
   const checkDownloader = async () => {
     const version = await checkVersion(tools.ytdlp, []);
     if (version || process.env.LUOPIAN_YTDLP || !vendorAvailable) {
-      return { command: tools.ytdlp, prefix: [], version };
+      const { command, args: prefix } = toolCommand(tools.ytdlp, []);
+      return { command, prefix, version };
     }
     const command = process.env.LUOPIAN_PYTHON || "python3";
     const prefix = ["-m", "yt_dlp"];
     return { command, prefix, version: await checkVersion(command, prefix) };
   };
+  const ffmpegVersion = toolCommand(tools.ffmpeg, ["-version"]);
   const [{ command, prefix, version }, ffmpeg, curl, aria2] = await Promise.all([
     checkDownloader(),
-    exec(tools.ffmpeg, ["-version"], options).then(
+    exec(ffmpegVersion.command, ffmpegVersion.args, options).then(
       () => true,
       () => false,
     ),
@@ -522,7 +536,8 @@ export async function getEngineInfo(refresh = false): Promise<EngineInfo> {
   return (await getTools(refresh)).info;
 }
 
-function stopProcess(child: ChildProcess, signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
+// Stops the whole process tree: yt-dlp starts FFmpeg and JavaScript runtimes of its own.
+export function stopProcess(child: ChildProcess, signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
   const pid = child.pid;
   if (!pid) return;
   if (windows) {
@@ -731,7 +746,8 @@ async function finishJob(job: Job, code: number | null, signal: NodeJS.Signals |
   }
   job.finishedAt = finishedAt;
   job.view = view;
-  store.active = null;
+  // Only the job holding the slot may release it.
+  if (store.active === job) store.active = null;
 }
 
 function trackChild(job: Job, child: ChildProcess | null) {
@@ -791,7 +807,39 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
       trackChild(job, null);
       resolve({ code, signal });
     });
+  }).then(async (result) => {
+    if (result.code !== 0 || result.signal || job.toolError || job.stopReason) return result;
+    return (await verifyOutput(job, tools)) ? result : { code: 1, signal: null };
   });
+}
+
+// Reads every packet of the reported file, the same check the CLI makes before saving.
+async function verifyOutput(job: Job, tools: ResolvedTools) {
+  if (job.outputs.length !== 1) return true;
+  const outputDir = dataDir(job);
+  const output = path.resolve(outputDir, job.outputs[0]!);
+  // inspectOutput rejects any other path or name, so only check a file it can accept.
+  if (
+    path.relative(outputDir, path.dirname(output)) !== "" ||
+    !validOutputFilename(path.basename(output), job.view)
+  )
+    return true;
+  const { command, args } = toolCommand(tools.ffmpeg, verifyArgs(output, job.view.output ?? "mp4"));
+  const child = spawn(command, args, {
+    cwd: outputDir,
+    env: tools.env,
+    stdio: "ignore",
+    detached: !windows,
+    windowsHide: true,
+  });
+  trackChild(job, child);
+  const passed = await new Promise<boolean>((resolve) => {
+    child.once("error", () => resolve(false));
+    child.once("close", (code, signal) => resolve(code === 0 && signal === null));
+  });
+  trackChild(job, null);
+  if (!passed && !job.stopReason) job.toolError = downloadMessages(job.locale).missingOutput;
+  return passed;
 }
 
 async function runFileDownload(job: Job, tools: ResolvedTools) {
@@ -934,6 +982,15 @@ async function prepareFiles(job: Job) {
   const staging = dataDir(job);
   await mkdir(staging, { mode: 0o700, recursive: true });
   if (!(await lstat(staging)).isDirectory()) throw new Error("Invalid download directory");
+  if (!job.view.file) {
+    // An interrupted merge or conversion can leave a cut-off file under its final
+    // name, which yt-dlp would report as already downloaded. Only resumable
+    // download leftovers stay.
+    for (const entry of await readdir(staging, { withFileTypes: true })) {
+      if (entry.isFile() && isVideoScratch(entry.name)) continue;
+      await rm(path.join(staging, entry.name), { recursive: true, force: true });
+    }
+  }
   if (desktop && (await diskIsLow(staging))) {
     throw new DownloadError(downloadMessages(job.locale).space, 507);
   }
@@ -1143,7 +1200,8 @@ export async function startJob(input: {
   store.pending = mutate(async () => {
     await ready();
     requireOpen(locale);
-    if (queuedJobs().length) throw new DownloadError(messages.busy, 409);
+    // A queued job may have started while this request waited for the lock.
+    if (store.active || queuedJobs().length) throw new DownloadError(messages.busy, 409);
     return launch(url, settings, locale);
   });
   try {

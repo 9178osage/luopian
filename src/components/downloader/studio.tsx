@@ -10,6 +10,7 @@ import {
   OUTPUTS,
   type Output,
 } from "../../../shared/video.mjs";
+import { LanguageToggle } from "@/components/language-toggle";
 import { useLocale } from "@/components/locale-provider";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
@@ -50,7 +51,8 @@ function RadioChoices<Option extends string>({
       <div
         className={cn(
           "mt-2 grid gap-2",
-          options.length === 3 ? "grid-cols-1 min-[380px]:grid-cols-3" : "grid-cols-2",
+          // Three labels such as “MP4 without audio” only fit side by side on wider windows.
+          options.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2",
         )}
       >
         {options.map((value) => (
@@ -71,7 +73,7 @@ function RadioChoices<Option extends string>({
               onChange={() => onSelect(value)}
               className="size-4 shrink-0 accent-accent"
             />
-            {optionLabel(value)}
+            <span className="min-w-0 leading-snug">{optionLabel(value)}</span>
           </label>
         ))}
       </div>
@@ -80,7 +82,7 @@ function RadioChoices<Option extends string>({
 }
 
 export function Studio() {
-  const { locale, setLocale } = useLocale();
+  const { locale } = useLocale();
   const text = copy(locale);
   const [source, setSource] = useState("");
   const [previewTarget, setPreviewTarget] = useState("");
@@ -93,6 +95,13 @@ export function Studio() {
   const [pending, setPending] = useState<{ action: "start" | JobAction; id?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [jobError, setJobError] = useState<{ id: string; message: string } | null>(null);
+  // Messages are written in the language of the moment, so a language switch clears them.
+  const [messageLocale, setMessageLocale] = useState(locale);
+  if (messageLocale !== locale) {
+    setMessageLocale(locale);
+    setError(null);
+    setJobError(null);
+  }
   const mutation = useRef(false);
   const editRevision = useRef(0);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -270,26 +279,7 @@ export function Studio() {
           </span>
           {text.title}
         </div>
-        <div
-          className="flex rounded-sm border border-line p-0.5"
-          role="group"
-          aria-label={text.language}
-        >
-          {(["zh", "en"] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={locale === value}
-              className={cn(
-                "min-h-9 min-w-10 rounded-[0.35rem] px-2 text-xs focus-visible:outline-2 focus-visible:outline-accent",
-                locale === value ? "bg-subtle text-fg" : "text-muted",
-              )}
-              onClick={() => setLocale(value)}
-            >
-              {value === "zh" ? "中文" : "EN"}
-            </button>
-          ))}
-        </div>
+        <LanguageToggle />
       </header>
 
       <section className="mt-8 sm:mt-13" aria-labelledby="download-heading">
@@ -394,8 +384,8 @@ export function Studio() {
             />
           )}
           {preview.failed && (
-            <p role="status" className="mt-2 text-xs text-muted">
-              {text.cantPreview}
+            <p role="status" className="mt-2 break-words text-xs text-muted">
+              {preview.failed}
             </p>
           )}
 

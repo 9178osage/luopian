@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
-import { checkDesktopBundle, externalScripts } from "./desktop-bundle-check.mjs";
+import { checkDesktopBundle, externalScripts, isMainModule } from "./desktop-bundle-check.mjs";
+
+const run = promisify(execFile);
 
 test("finds scripts served from another origin", () => {
   const origin = "http://127.0.0.1:18080";
@@ -45,6 +50,12 @@ test(
       '<html><script type="module" src="/assets/app.js"></script></html>',
     );
     assert.deepEqual(await checkDesktopBundle(directory), []);
+    // Run from the command line, as CI does, so a skipped check cannot pass silently.
+    const { stdout } = await run(process.execPath, [
+      fileURLToPath(new URL("./desktop-bundle-check.mjs", import.meta.url)),
+      directory,
+    ]);
+    assert.match(stdout, /^Desktop bundle check passed: /m);
   },
 );
 
@@ -58,4 +69,22 @@ test("rejects a runtime that loads a remote script", { timeout: 20000 }, async (
     problems.some((problem) => problem.includes("external script")),
     problems.join("\n"),
   );
+});
+
+test("recognizes the command-line entry through symlinks and Windows drive case", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-bundle-entry-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const script = path.join(directory, "check.mjs");
+  await writeFile(script, "");
+  assert.equal(isMainModule(script, script), true);
+  assert.equal(isMainModule(undefined, script), false);
+  assert.equal(isMainModule(path.join(directory, "other.mjs"), script), false);
+  assert.equal(isMainModule("C:\\Repo\\check.mjs", "c:\\repo\\check.mjs", "win32"), true);
+  const link = path.join(directory, "link.mjs");
+  try {
+    await symlink(script, link);
+  } catch {
+    return; // Windows without symlink rights.
+  }
+  assert.equal(isMainModule(link, script), true);
 });

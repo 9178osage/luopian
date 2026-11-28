@@ -49,14 +49,20 @@ export class FileDownloadError extends Error {
   }
 }
 
-/** @param {string} value */
-export function safeFilename(value) {
-  let name = (value.split(/[/\\]/).at(-1) ?? "")
-    .replace(/[<>:"|?*\p{Cc}\u202A-\u202E\u2066-\u2069]/gu, "_")
-    .trim()
-    .replace(/[. ]+$/, "");
+/** @param {string} name */
+function usableName(name) {
   if (!name || name === partialName) return "download";
-  if (/^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)/i.test(name)) name = `_${name}`;
+  return /^(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)/i.test(name) ? `_${name}` : name;
+}
+
+/** @param {string} value @returns {string} */
+export function safeFilename(value) {
+  const name = usableName(
+    (value.split(/[/\\]/).at(-1) ?? "")
+      .replace(/[<>:"|?*\p{Cc}\u202A-\u202E\u2066-\u2069]/gu, "_")
+      .trim()
+      .replace(/[. ]+$/, ""),
+  );
   if (Buffer.byteLength(name) <= 180) return name;
   const extension = path.extname(name);
   const suffix = Buffer.byteLength(extension) <= 24 ? extension : "";
@@ -65,7 +71,12 @@ export function safeFilename(value) {
     if (Buffer.byteLength(shortened + character + suffix) > 180) break;
     shortened += character;
   }
-  return shortened.replace(/[. ]+$/, "") + suffix;
+  // Cutting the name can expose a reserved device name, trailing dots or spaces,
+  // or the staging file's own name, so the shortened result is checked again.
+  const stem = shortened.replace(/[. ]+$/, "");
+  const result = usableName(stem ? stem + suffix : suffix && `download${suffix}`);
+  // A device-name prefix can add one byte. The prefixed name is no longer reserved.
+  return Buffer.byteLength(result) > 180 ? safeFilename(result) : result;
 }
 
 /** @param {string} value */
@@ -74,6 +85,16 @@ function decode(value) {
     return decodeURIComponent(value);
   } catch {
     return value;
+  }
+}
+
+/** @param {string} value @param {string} [base] */
+function parseUrl(value, base) {
+  try {
+    return new URL(value, base);
+  } catch {
+    // A malformed Location or effective URL is a failed transfer, not a crash.
+    return null;
   }
 }
 
@@ -100,7 +121,9 @@ function responseInfo(output, originalUrl, singleRequest = false) {
       status = Number(match[1]);
       headers.clear();
       collecting = true;
-    } else if (line.startsWith("luopian-url:") && line.length > 12) {
+    } else if (!collecting && line.startsWith("luopian-url:") && line.length > 12) {
+      // Only curl's --write-out trailer follows a finished header block. A
+      // response header with the same name must not choose the checkpoint URI.
       effective = line.slice(12);
     } else if (!line) {
       collecting = false;
@@ -109,7 +132,7 @@ function responseInfo(output, originalUrl, singleRequest = false) {
       if (colon > 0) headers.set(line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim());
     }
   }
-  const url = new URL(effective ?? originalUrl);
+  const url = parseUrl(effective ?? originalUrl) ?? new URL(originalUrl);
   url.hash = "";
   const disposition = headers.get("content-disposition") ?? "";
   const extended = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(disposition)?.[1];
@@ -196,7 +219,7 @@ async function fileSize(filename) {
   }
 }
 
-/** @param {Transfer} options @param {string} command @param {string[]} args @param {'curl' | 'aria2'} backend @param {{ onSpawn?: (pid: number) => Promise<void>, onHeaders?: (head: string, pid: number) => Promise<void> }} controls */
+/** @param {Transfer} options @param {string} command @param {string[]} args @param {'curl' | 'aria2'} backend @param {{ onSpawn?: (pid: number) => Promise<void>, onHeaders?: (head: string, pid: number) => Promise<boolean | void> }} controls */
 function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
   options.checkActive?.();
   return new Promise((resolve) => {
@@ -215,6 +238,7 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
     let error;
     /** @type {NodeJS.ErrnoException | undefined} */
     let checkpointError;
+    let rejected = false;
     const progress = (/** @type {string} */ chunk) => {
       const lines = (tail + chunk).split(/[\r\n]/);
       tail = (lines.pop() ?? "").slice(-2000);
@@ -235,10 +259,19 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
           const head = heads.slice(0, -1).find((part) => /^HTTP\/\S+ [2-5]\d\d\b/.test(part));
           if (head) {
             // Bytes written without a saved checkpoint could not be verified after a crash.
-            headerSaved = onHeaders(head, child.pid).catch((cause) => {
-              checkpointError = cause;
-              if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-            });
+            headerSaved = onHeaders(head, child.pid).then(
+              (accepted) => {
+                // A response that cannot extend the checkpoint is stopped before its body
+                // is written, instead of being downloaded only to be discarded.
+                if (accepted !== false) return;
+                rejected = true;
+                if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+              },
+              (cause) => {
+                checkpointError = cause;
+                if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+              },
+            );
           }
         }
       }
@@ -263,6 +296,7 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
         code,
         stdout,
         error,
+        rejected,
         writeFailure: diskFull
           ? "space"
           : checkpointError || (backend === "curl" && code === 23)
@@ -386,6 +420,14 @@ async function curlDownload(options, part, state) {
       async onHeaders(head, writer) {
         const info = responseInfo(head, url, true);
         const { meta } = info;
+        // The server sent a different or whole file. Its body would be appended to the
+        // verified prefix and then discarded, so stop and start over at once.
+        if (
+          resume &&
+          (info.status === 200 || info.status === 206) &&
+          !matchesResume(info, resume, offset)
+        )
+          return false;
         if (meta.html || !meta.validator || meta.length === 0) return;
         if (resume ? !matchesResume(info, resume, offset) : info.status !== 200) return;
         await checkpoint(options.directory, {
@@ -397,14 +439,19 @@ async function curlDownload(options, part, state) {
         });
       },
     });
+    if (result.rejected) {
+      await clearPartial(options.directory);
+      return curlDownload(options, part, null);
+    }
     if (result.writeFailure) {
       await clearPartial(options.directory);
       throw new FileDownloadError(result.writeFailure);
     }
     info = responseInfo(result.stdout, url, true);
     if (info.status < 300 || info.status >= 400 || !info.location) break;
-    const next = new URL(info.location, url);
+    const next = parseUrl(info.location, url);
     if (
+      !next ||
       redirects >= 10 ||
       !["http:", "https:"].includes(next.protocol) ||
       next.username ||
@@ -505,6 +552,25 @@ async function ariaDownload(options, part, state) {
     "curl",
   );
   const { status, meta, effectiveUrl } = responseInfo(result.stdout, options.url);
+  // curl --fail exits non-zero for every 4xx, so classify by the HTTP status first.
+  // A failure below 400 means the check never finished, e.g. a redirect target timed out.
+  const transient =
+    (result.code !== 0 && status < 400) || status === 408 || status === 429 || status >= 500;
+  if (
+    state?.backend === "aria2" &&
+    transient &&
+    (await canResumeAria(options.directory, part, state))
+  ) {
+    // The server could not be checked right now. Keep the verified segments for
+    // the next attempt instead of restarting the whole file with curl.
+    if (result.error) throw result.error;
+    throw new FileDownloadError("transfer", status >= 400 ? status : undefined);
+  }
+  if (status === 404 || status === 410) {
+    // The file is gone, so its saved segments can never be completed.
+    await clearPartial(options.directory);
+    throw new FileDownloadError("http", status);
+  }
   if (
     result.code !== 0 ||
     status !== 200 ||
