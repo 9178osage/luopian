@@ -7,6 +7,7 @@ const [bundle, requestedPort] = process.argv.slice(2);
 const token = Buffer.from(process.env.LUOPIAN_DESKTOP_TOKEN ?? "", "utf8");
 delete process.env.LUOPIAN_DESKTOP_TOKEN;
 const shutdownDownloads = Symbol.for("luopian.shutdownDownloads");
+const flushPreferences = Symbol.for("luopian.flushPreferences");
 const desktopRequest = Symbol.for("luopian.desktopRequest");
 const requests = new AsyncLocalStorage();
 
@@ -19,7 +20,7 @@ async function shutdown(exitCode = 0) {
   server?.close();
   server?.closeAllConnections();
   try {
-    await globalThis[shutdownDownloads]?.();
+    await Promise.all([globalThis[shutdownDownloads]?.(), globalThis[flushPreferences]?.()]);
   } catch (error) {
     console.error(error);
     exitCode = 1;

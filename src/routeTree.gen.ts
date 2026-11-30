@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ApiEngineRouteImport } from './routes/api/engine'
 import { Route as ApiJobsRouteImport } from './routes/api/jobs'
+import { Route as ApiPreferencesRouteImport } from './routes/api/preferences'
 import { Route as ApiProbeRouteImport } from './routes/api/probe'
 import { Route as ApiJobsJobIdRouteImport } from './routes/api/jobs/$jobId'
 import { Route as ApiJobsJobIdFileRouteImport } from './routes/api/jobs/$jobId/file'
@@ -29,6 +30,11 @@ const ApiEngineRoute = ApiEngineRouteImport.update({
 const ApiJobsRoute = ApiJobsRouteImport.update({
   id: '/api/jobs',
   path: '/api/jobs',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiPreferencesRoute = ApiPreferencesRouteImport.update({
+  id: '/api/preferences',
+  path: '/api/preferences',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiProbeRoute = ApiProbeRouteImport.update({
@@ -51,6 +57,7 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/api/engine': typeof ApiEngineRoute
   '/api/jobs': typeof ApiJobsRouteWithChildren
+  '/api/preferences': typeof ApiPreferencesRoute
   '/api/probe': typeof ApiProbeRoute
   '/api/jobs/$jobId': typeof ApiJobsJobIdRouteWithChildren
   '/api/jobs/$jobId/file': typeof ApiJobsJobIdFileRoute
@@ -59,6 +66,7 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/api/engine': typeof ApiEngineRoute
   '/api/jobs': typeof ApiJobsRouteWithChildren
+  '/api/preferences': typeof ApiPreferencesRoute
   '/api/probe': typeof ApiProbeRoute
   '/api/jobs/$jobId': typeof ApiJobsJobIdRouteWithChildren
   '/api/jobs/$jobId/file': typeof ApiJobsJobIdFileRoute
@@ -68,6 +76,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/api/engine': typeof ApiEngineRoute
   '/api/jobs': typeof ApiJobsRouteWithChildren
+  '/api/preferences': typeof ApiPreferencesRoute
   '/api/probe': typeof ApiProbeRoute
   '/api/jobs/$jobId': typeof ApiJobsJobIdRouteWithChildren
   '/api/jobs/$jobId/file': typeof ApiJobsJobIdFileRoute
@@ -78,6 +87,7 @@ export interface FileRouteTypes {
     | '/'
     | '/api/engine'
     | '/api/jobs'
+    | '/api/preferences'
     | '/api/probe'
     | '/api/jobs/$jobId'
     | '/api/jobs/$jobId/file'
@@ -86,6 +96,7 @@ export interface FileRouteTypes {
     | '/'
     | '/api/engine'
     | '/api/jobs'
+    | '/api/preferences'
     | '/api/probe'
     | '/api/jobs/$jobId'
     | '/api/jobs/$jobId/file'
@@ -94,6 +105,7 @@ export interface FileRouteTypes {
     | '/'
     | '/api/engine'
     | '/api/jobs'
+    | '/api/preferences'
     | '/api/probe'
     | '/api/jobs/$jobId'
     | '/api/jobs/$jobId/file'
@@ -103,6 +115,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   ApiEngineRoute: typeof ApiEngineRoute
   ApiJobsRoute: typeof ApiJobsRouteWithChildren
+  ApiPreferencesRoute: typeof ApiPreferencesRoute
   ApiProbeRoute: typeof ApiProbeRoute
 }
 
@@ -127,6 +140,13 @@ declare module '@tanstack/react-router' {
       path: '/api/jobs'
       fullPath: '/api/jobs'
       preLoaderRoute: typeof ApiJobsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/preferences': {
+      id: '/api/preferences'
+      path: '/api/preferences'
+      fullPath: '/api/preferences'
+      preLoaderRoute: typeof ApiPreferencesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/probe': {
@@ -180,6 +200,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ApiEngineRoute: ApiEngineRoute,
   ApiJobsRoute: ApiJobsRouteWithChildren,
+  ApiPreferencesRoute: ApiPreferencesRoute,
   ApiProbeRoute: ApiProbeRoute,
 }
 export const routeTree = rootRouteImport

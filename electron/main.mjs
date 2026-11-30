@@ -6,7 +6,7 @@ import { access, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseUrl, rotateLog } from "./runtime.mjs";
+import { parseUrl, readSavedLocaleFile, rotateLog } from "./runtime.mjs";
 
 const appDir = path.dirname(fileURLToPath(import.meta.url));
 const runtimeDir = app.isPackaged
@@ -148,6 +148,8 @@ async function startWorker() {
         ELECTRON_RUN_AS_NODE: "1",
         LUOPIAN_DESKTOP: "1",
         LUOPIAN_DESKTOP_TOKEN: token,
+        // Persist UI preferences in userData so port changes keep the chosen language.
+        LUOPIAN_USER_DATA: process.env.LUOPIAN_USER_DATA || app.getPath("userData"),
         // requestSingleInstanceLock below guarantees no other service owns saved jobs.
         LUOPIAN_SINGLE_INSTANCE: "1",
       },
@@ -219,12 +221,15 @@ async function openWindow() {
     if (!worker) await startWorker();
     if (quitting || !worker?.origin) return;
     const { origin, desktopSession } = worker;
+    const savedLocale = await readSavedLocaleFile(
+      path.join(process.env.LUOPIAN_USER_DATA || app.getPath("userData"), "preferences.json"),
+    );
     const window = new BrowserWindow({
       width: 1100,
       height: 780,
       minWidth: 460,
       minHeight: 520,
-      title: "落片",
+      title: savedLocale === "en" ? "Luopian" : "落片",
       // Matches --color-bg in src/styles.css, so the window does not flash a different shade.
       backgroundColor: "#11131a",
       webPreferences: {
