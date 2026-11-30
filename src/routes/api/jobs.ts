@@ -14,10 +14,14 @@ export const Route = createFileRoute("/api/jobs")({
     middleware: [desktopDownloads],
     handlers: {
       GET: async ({ request }) => {
-        const locale = parseLocale(new URL(request.url).searchParams.get("lang"));
-        const { listJobs } = await import("@/lib/downloader/engine.server");
+        const url = new URL(request.url);
+        const locale = parseLocale(url.searchParams.get("lang"));
+        const poll = url.searchParams.get("poll") === "1";
+        const { hasPendingSync, listJobs } = await import("@/lib/downloader/engine.server");
         try {
-          return jobJson(await listJobs());
+          const jobs = await listJobs({ verifyFiles: !poll });
+          const headers = hasPendingSync() ? { "x-luopian-pending-sync": "1" } : undefined;
+          return jobJson(jobs, 200, headers);
         } catch {
           return jobJson({ error: downloadMessages(locale).storage }, 500);
         }

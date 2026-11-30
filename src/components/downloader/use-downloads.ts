@@ -2,10 +2,15 @@ import { useEffect, useRef, useState } from "react";
 
 import type { JobView } from "@/lib/downloader/types";
 import type { Locale } from "@/lib/i18n";
+import {
+  isActive,
+  nextPollDelay,
+  OFFLINE_RETRY_MAX_MS,
+  OFFLINE_RETRY_MIN_MS,
+  shouldRefreshOnFocus,
+} from "./poll-policy";
 
-export function isActive(job: JobView) {
-  return job.status === "queued" || job.status === "running" || job.status === "canceling";
-}
+export { isActive };
 
 function orderJobs(jobs: JobView[]) {
   function rank(job: JobView) {
@@ -28,9 +33,20 @@ export function useDownloads(locale: Locale) {
   useEffect(() => {
     const lifetime = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let retryDelay = 1000;
+    let retryDelay = OFFLINE_RETRY_MIN_MS;
+    let lastFreshAt = 0;
 
-    async function poll() {
+    function clearTimer() {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    }
+
+    async function poll(passive: boolean) {
+      if (lifetime.signal.aborted) return;
+      clearTimer();
+      currentPoll.current?.abort();
       const controller = new AbortController();
       currentPoll.current = controller;
       const signal = AbortSignal.any([
@@ -38,31 +54,78 @@ export function useDownloads(locale: Locale) {
         controller.signal,
         AbortSignal.timeout(8000),
       ]);
-      let delay = retryDelay;
+      let delayRetry = retryDelay;
+      let nextJobs: JobView[] = [];
+      let pendingSync = false;
+      let offline = false;
+      const query = passive ? `lang=${locale}&poll=1` : `lang=${locale}`;
       try {
-        const response = await fetch(`/api/jobs?lang=${locale}`, { cache: "no-store", signal });
+        const response = await fetch(`/api/jobs?${query}`, { cache: "no-store", signal });
         if (!response.ok) throw new Error(String(response.status));
-        const next: JobView[] = await response.json();
+        pendingSync = response.headers.get("x-luopian-pending-sync") === "1";
+        nextJobs = await response.json();
         if (signal.aborted) return;
-        setJobs(orderJobs(next));
+        setJobs(orderJobs(nextJobs));
         setConnection("ready");
-        retryDelay = 1000;
-        delay = next.some(isActive) ? 950 : 4000;
+        retryDelay = OFFLINE_RETRY_MIN_MS;
+        if (!passive) lastFreshAt = Date.now();
       } catch {
         if (lifetime.signal.aborted || controller.signal.aborted) return;
+        offline = true;
         setConnection("offline");
-        retryDelay = Math.min(retryDelay * 2, 8000);
+        delayRetry = retryDelay;
+        retryDelay = Math.min(retryDelay * 2, OFFLINE_RETRY_MAX_MS);
       } finally {
         if (currentPoll.current === controller) currentPoll.current = null;
       }
-      if (!lifetime.signal.aborted && !controller.signal.aborted) {
-        timer = setTimeout(() => void poll(), delay);
+      if (lifetime.signal.aborted || controller.signal.aborted) return;
+      const delay = nextPollDelay({
+        hidden: document.visibilityState === "hidden",
+        offline,
+        retryDelay: delayRetry,
+        jobs: nextJobs,
+        pendingSync,
+      });
+      if (delay !== null) {
+        timer = setTimeout(() => void poll(true), delay);
       }
     }
 
-    void poll();
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden") {
+        clearTimer();
+        currentPoll.current?.abort();
+        return;
+      }
+      void poll(false);
+    }
+
+    function onFocus() {
+      if (
+        shouldRefreshOnFocus({
+          hidden: document.visibilityState === "hidden",
+          inFlight: currentPoll.current !== null,
+          now: Date.now(),
+          lastFreshAt,
+        })
+      ) {
+        void poll(false);
+      }
+    }
+
+    function onOnline() {
+      if (document.visibilityState !== "hidden") void poll(false);
+    }
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
+    void poll(false);
     return () => {
-      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
+      clearTimer();
       lifetime.abort();
     };
   }, [locale, revision]);

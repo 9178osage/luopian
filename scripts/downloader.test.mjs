@@ -3889,3 +3889,149 @@ portable(
     assert.equal(recovered.track, undefined);
   },
 );
+
+portable(
+  "passive polls skip redundant lstat checks on settled done jobs while save and foreground refresh still check disk",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "idle-lstat-"));
+    const filename = `片段 [${good}].mp4`;
+    const ids = [];
+    const now = Date.now();
+    for (let index = 0; index < 5; index++) {
+      const id = randomUUID();
+      ids.push(id);
+      await mkdir(path.join(directory, id, "files"), { recursive: true });
+      await writeFile(path.join(directory, id, "files", filename), "synthetic video");
+      await saveManifest(directory, id, {
+        schema: 1,
+        ownerPid: process.pid,
+        locale: "en",
+        finishedAt: now,
+        staged: true,
+        view: {
+          ...input(good),
+          id,
+          status: "done",
+          percent: 100,
+          speed: null,
+          eta: null,
+          filename,
+          bytes: 15,
+          error: null,
+          startedAt: now - 1000,
+        },
+      });
+    }
+
+    const script = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+
+const rootDir = ${JSON.stringify(directory)};
+const ids = ${JSON.stringify(ids)};
+const filename = ${JSON.stringify(filename)};
+let lstatCount = 0;
+const originalLstat = fs.lstat;
+fs.lstat = async (target, ...rest) => {
+  if (String(target).startsWith(rootDir)) lstatCount += 1;
+  return originalLstat(target, ...rest);
+};
+syncBuiltinESMExports();
+
+const engine = await import(${JSON.stringify(engineUrl)});
+await engine.listJobs();
+const initialLstats = lstatCount;
+
+lstatCount = 0;
+for (let poll = 0; poll < 10; poll++) {
+  await engine.listJobs({ verifyFiles: false });
+}
+const passivePollLstats = lstatCount;
+
+lstatCount = 0;
+await engine.listJobs();
+const foregroundLstats = lstatCount;
+
+await fs.rm(path.join(rootDir, ids[0], "files", filename));
+const saveStatusAfterDelete = (await engine.openJobFile(ids[0])).status;
+const passiveAfterSaveMiss = (await engine.listJobs({ verifyFiles: false })).find(
+  (item) => item.id === ids[0],
+);
+
+await fs.rm(path.join(rootDir, ids[1], "files", filename));
+const foregroundAfterSecondDelete = (await engine.listJobs()).find((item) => item.id === ids[1]);
+const saveStatusSecondDelete = (await engine.openJobFile(ids[1])).status;
+
+await engine.shutdownDownloads();
+console.log(
+  JSON.stringify({
+    initialLstats,
+    passivePollLstats,
+    foregroundLstats,
+    saveStatusAfterDelete,
+    passiveAfterSaveMissStatus: passiveAfterSaveMiss?.status,
+    foregroundAfterSecondDeleteStatus: foregroundAfterSecondDelete?.status,
+    saveStatusSecondDelete,
+  }),
+);`;
+
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const result = JSON.parse(stdout);
+    assert.equal(result.passivePollLstats, 0);
+    assert.equal(result.foregroundLstats, 15);
+    assert.ok(result.initialLstats >= 15);
+    assert.equal(result.saveStatusAfterDelete, 404);
+    assert.equal(result.passiveAfterSaveMissStatus, "error");
+    assert.equal(result.foregroundAfterSecondDeleteStatus, "error");
+    assert.equal(result.saveStatusSecondDelete, 404);
+  },
+);
+
+portable(
+  "passive polls preserve #03 pending sync recovery and hasPendingSync signal",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    let failInspectReaddir = false;
+    let targetId = "";
+    const originalReaddir = fs.readdir;
+    const mockedReaddir = t.mock.method(fs, "readdir", async (dir, options) => {
+      if (
+        failInspectReaddir &&
+        targetId &&
+        path.resolve(String(dir)) === path.join(root, targetId, "transfer")
+      ) {
+        throw Object.assign(new Error("input/output error"), { code: "EIO" });
+      }
+      return originalReaddir(dir, options);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockedReaddir.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    failInspectReaddir = true;
+    const job = await engine.startJob(input(good));
+    targetId = job.id;
+    const pending = await waitFor(job, (item) => item.status === "error");
+    assert.equal(pending.status, "error");
+    assert.equal(engine.hasPendingSync(), true);
+
+    failInspectReaddir = false;
+    const recovered = (await engine.listJobs({ verifyFiles: false })).find(
+      (item) => item.id === job.id,
+    );
+    assert.equal(recovered?.status, "done");
+    assert.equal(engine.hasPendingSync(), false);
+    const res = await engine.openJobFile(job.id);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "synthetic video");
+  },
+);

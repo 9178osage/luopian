@@ -83,6 +83,7 @@ const manifest = ".luopian-job.json";
 const minimumFreeBytes = 512n * 1024n ** 2n;
 const previewMaxBytes = 2 * 1024 ** 3;
 const keepFor = 3 * 60 * 60 * 1000;
+const fileCheckTtlMs = 30 * 1000;
 const queueLimit = 100;
 const keepCount = queueLimit;
 const outputPrefix = "luopian-file:";
@@ -132,6 +133,7 @@ type Job = SavedJob & {
   toolError: string | null;
   liveState: LiveRejection | null;
   diskWriteFailed: boolean;
+  fileVerifiedAt: number | null;
   progress: ReturnType<typeof createProgressTracker>;
 };
 
@@ -277,6 +279,7 @@ function createJob(saved: SavedJob, dir: string): Job {
     toolError: null,
     liveState: null,
     diskWriteFailed: false,
+    fileVerifiedAt: null,
     progress: createProgressTracker(),
   };
 }
@@ -717,6 +720,7 @@ async function publishPendingUnlocked(job: Job) {
     job.unverified = undefined;
     job.finishedAt = Math.max(job.view.startedAt, Date.now());
     job.view = terminalView(job, "done", null, { filename: ready.filename, bytes });
+    job.fileVerifiedAt = Date.now();
     await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
     try {
       await persist(job);
@@ -939,14 +943,25 @@ async function retryRecoveryUnlocked(job: Job) {
   await applyRecovery(job, recovered);
 }
 
+function needsSync(job: Job) {
+  return (
+    job.finishing ||
+    job.recoveryPending ||
+    Boolean(job.ready) ||
+    job.checkpointPending ||
+    job.needsPersist
+  );
+}
+
+export function hasPendingSync() {
+  for (const job of store.jobs.values()) {
+    if (needsSync(job)) return true;
+  }
+  return false;
+}
+
 async function syncJob(job: Job, forcePersist: boolean) {
-  if (
-    !job.finishing &&
-    !job.recoveryPending &&
-    !job.ready &&
-    !job.checkpointPending &&
-    !job.needsPersist
-  ) {
+  if (!needsSync(job)) {
     return;
   }
   await serializeJob(job, async () => {
@@ -1466,6 +1481,7 @@ async function finishJob(job: Job, code: number | null, signal: NodeJS.Signals |
       job.preserveFiles = preserveFiles;
       job.finishedAt = finishedAt;
       job.view = view;
+      job.fileVerifiedAt = view.status === "done" ? Date.now() : null;
       job.needsPersist = !persisted && (view.status === "done" || Boolean(ready));
       job.persistRetryAt = job.needsPersist ? Date.now() + 5000 : 0;
     } finally {
@@ -2063,14 +2079,16 @@ function hasExpired(job: Job) {
   return job.finishedAt !== null && Date.now() - job.finishedAt > keepFor;
 }
 
-export async function listJobs(): Promise<JobView[]> {
+export async function listJobs({ verifyFiles = true }: { verifyFiles?: boolean } = {}): Promise<
+  JobView[]
+> {
   await ready();
   let finished = 0;
   const recent = [...store.jobs.values()]
     .filter((job) => job.view.status !== "queued")
     .sort(byRecency)
     .filter((job) => !hasExpired(job) && (job.finishedAt === null || ++finished <= keepCount));
-  return Promise.all([...recent, ...queuedJobs()].map(currentView));
+  return Promise.all([...recent, ...queuedJobs()].map((job) => currentView(job, verifyFiles)));
 }
 
 async function findJob(id: string) {
@@ -2185,22 +2203,40 @@ export async function retryJob(id: string, lang?: unknown) {
 
 async function locateFile(job: Job) {
   const { filename, status, bytes } = job.view;
-  if (status !== "done" || !validOutputFilename(filename, job.view) || bytes === null) return null;
+  if (status !== "done" || !validOutputFilename(filename, job.view) || bytes === null) {
+    job.fileVerifiedAt = null;
+    return null;
+  }
   const dir = dataDir(job);
   try {
-    if (!(await lstat(job.dir)).isDirectory() || !(await lstat(dir)).isDirectory()) return null;
+    if (!(await lstat(job.dir)).isDirectory() || !(await lstat(dir)).isDirectory()) {
+      job.fileVerifiedAt = null;
+      return null;
+    }
     const filePath = path.join(dir, filename);
     const details = await lstat(filePath);
-    return details.isFile() && details.size === bytes ? { filePath, filename, bytes } : null;
+    if (details.isFile() && details.size === bytes) {
+      job.fileVerifiedAt = Date.now();
+      return { filePath, filename, bytes };
+    }
+    job.fileVerifiedAt = null;
+    return null;
   } catch {
+    job.fileVerifiedAt = null;
     return null;
   }
 }
 
-async function currentView(job: Job) {
+async function currentView(job: Job, verifyFiles = true) {
   await syncJob(job, false);
-  if (job.view.status === "done" && !(await locateFile(job))) {
-    return terminalView(job, "error", downloadMessages(job.locale).missingFile);
+  if (job.view.status === "done") {
+    const fresh =
+      !verifyFiles &&
+      job.fileVerifiedAt !== null &&
+      Date.now() - job.fileVerifiedAt < fileCheckTtlMs;
+    if (!fresh && !(await locateFile(job))) {
+      return terminalView(job, "error", downloadMessages(job.locale).missingFile);
+    }
   }
   return job.view;
 }
@@ -2234,6 +2270,7 @@ export async function openJobFile(id: string, locale: Locale = "zh"): Promise<Re
     try {
       const details = await file.stat();
       if (!details.isFile() || details.size !== bytes) {
+        job.fileVerifiedAt = null;
         await file.close();
         return missing();
       }
@@ -2253,10 +2290,12 @@ export async function openJobFile(id: string, locale: Locale = "zh"): Promise<Re
         },
       });
     } catch {
+      job.fileVerifiedAt = null;
       await file.close().catch(() => undefined);
       return missing();
     }
   } catch {
+    job.fileVerifiedAt = null;
     return missing();
   }
 }
