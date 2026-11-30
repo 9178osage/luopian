@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants, existsSync } from "node:fs";
+import { constants, existsSync, type Dirent } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -22,21 +22,26 @@ import { processIsAlive } from "../../../shared/process-lifetime.mjs";
 import {
   downloadDirectFile,
   FileDownloadError,
-  hasDirectCheckpoint,
+  inspectDirectCheckpoint,
   safeFilename,
 } from "../../../shared/direct-download.mjs";
 import {
+  classifyVerifyFailure,
   isOutput,
   isQuality,
   isVideoScratch,
+  LIVE_PRINT_TEMPLATE,
+  liveStateFromError,
   MAX_BATCH_URLS,
   normalizeFileUrl,
   normalizeVideoUrl,
   outputExtension,
+  parseLiveState,
   resolveVideoUrl,
   verifyArgs,
   videoArgs,
   videoFilename,
+  type LiveRejection,
   type Output,
 } from "../../../shared/video.mjs";
 import { parseLocale, type Locale } from "../i18n.ts";
@@ -71,16 +76,27 @@ const queueLimit = 100;
 const keepCount = queueLimit;
 const outputPrefix = "luopian-file:";
 const progressPrefix = "luopian-progress:";
+const livePrefix = "luopian-live:";
 const exec = promisify(execFile);
 
 type StopReason = "cancel" | "space" | "timeout" | "size" | "shutdown";
 type Settings = { quality: JobView["quality"]; output?: Output; file?: FileDownloader };
+
+type PendingPublish = {
+  filename: string;
+  bytes?: number;
+  source?: string;
+  verify?: boolean;
+};
 
 type SavedJob = {
   schema: 1;
   ownerPid: number;
   locale: Locale;
   finishedAt: number | null;
+  staged?: boolean;
+  ready?: PendingPublish;
+  unverified?: boolean;
   queueOrder?: number;
   view: JobView;
 };
@@ -90,10 +106,21 @@ type Job = SavedJob & {
   child: ChildProcess | null;
   settled: Promise<void> | null;
   committing: boolean;
+  finishing: boolean;
+  serial: Promise<void>;
+  needsPersist: boolean;
+  persistRetryAt: number;
+  recoveryPending: boolean;
+  checkpointPending: boolean;
+  preserveFiles: boolean;
+  fileOutput: { filename: string; part: string; bytes: number } | null;
+  verifiedOutput: { filename: string; bytes: number } | null;
+  verifyPending: { filename: string; bytes?: number } | null;
   stopReason: StopReason | null;
   killTimer: NodeJS.Timeout | null;
   outputs: string[];
   toolError: string | null;
+  liveState: LiveRejection | null;
   diskWriteFailed: boolean;
 };
 
@@ -162,30 +189,51 @@ function transferDir(job: Job) {
 }
 
 async function discardFiles(job: Job) {
-  const dirs = job.view.file ? [dataDir(job), transferDir(job)] : [dataDir(job)];
   await Promise.all(
-    dirs.map((dir) => rm(dir, { recursive: true, force: true }).catch(() => undefined)),
+    [dataDir(job), transferDir(job)].map((dir) =>
+      rm(dir, { recursive: true, force: true }).catch(() => undefined),
+    ),
   );
 }
 
-async function hasCheckpoint(job: Job) {
-  if (!desktop) return false;
+type CheckpointState = "present" | "none" | "unknown";
+
+async function inspectVideoScratch(directory: string): Promise<CheckpointState> {
   try {
-    if (job.view.file) return await hasDirectCheckpoint(transferDir(job), job.view.url);
-    const directory = dataDir(job);
-    if (!(await lstat(directory)).isDirectory()) return false;
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (
-        entry.isFile() &&
-        isVideoScratch(entry.name) &&
-        (await lstat(path.join(directory, entry.name))).size > 0
-      )
-        return true;
+    if (!(await lstat(directory)).isDirectory()) return "none";
+    const entries = await readdir(directory, { withFileTypes: true });
+    let sawUnknown = false;
+    for (const entry of entries) {
+      if (!entry.isFile() || !isVideoScratch(entry.name)) continue;
+      try {
+        if ((await lstat(path.join(directory, entry.name))).size > 0) return "present";
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") sawUnknown = true;
+      }
     }
-    return false;
-  } catch {
-    return false;
+    return sawUnknown ? "unknown" : "none";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "none" : "unknown";
   }
+}
+
+async function inspectCheckpoint(job: Job): Promise<CheckpointState> {
+  if (!desktop) return "none";
+  if (job.view.file) {
+    const state = await inspectDirectCheckpoint(transferDir(job), job.view.url);
+    if (state !== "none") return state;
+    try {
+      await readdir(transferDir(job));
+      return "none";
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "none" : "unknown";
+    }
+  }
+  const staged = await inspectVideoScratch(transferDir(job));
+  if (staged === "present") return "present";
+  const legacy = job.staged ? "none" : await inspectVideoScratch(dataDir(job));
+  if (legacy === "present") return "present";
+  return staged === "unknown" || legacy === "unknown" ? "unknown" : "none";
 }
 
 // A recorded owner PID can be reused by an unrelated process after a crash. When
@@ -202,10 +250,21 @@ function createJob(saved: SavedJob, dir: string): Job {
     child: null,
     settled: null,
     committing: false,
+    finishing: false,
+    serial: Promise.resolve(),
+    needsPersist: false,
+    persistRetryAt: 0,
+    recoveryPending: false,
+    checkpointPending: false,
+    preserveFiles: Boolean(saved.unverified),
+    fileOutput: null,
+    verifiedOutput: null,
+    verifyPending: null,
     stopReason: null,
     killTimer: null,
     outputs: [],
     toolError: null,
+    liveState: null,
     diskWriteFailed: false,
   };
 }
@@ -230,13 +289,22 @@ function terminalView(
   return view;
 }
 
-async function persist(job: Job, view = job.view, finishedAt = job.finishedAt) {
+async function persist(
+  job: Job,
+  view = job.view,
+  finishedAt = job.finishedAt,
+  ready = job.ready,
+  unverified = job.unverified,
+) {
   const temporary = path.join(job.dir, `${manifest}.${randomUUID()}.tmp`);
   const data: SavedJob = {
     schema: 1,
     ownerPid: job.ownerPid,
     locale: job.locale,
     finishedAt,
+    ...(job.staged ? { staged: true } : {}),
+    ...(ready ? { ready } : {}),
+    ...(unverified ? { unverified: true } : {}),
     queueOrder: job.queueOrder,
     view,
   };
@@ -250,6 +318,30 @@ async function persist(job: Job, view = job.view, finishedAt = job.finishedAt) {
 
 function nullable<T>(value: unknown, check: (value: unknown) => value is T) {
   return value === null || check(value);
+}
+
+function validReady(value: unknown, view: JobView): value is PendingPublish {
+  if (!value || typeof value !== "object") return false;
+  const ready = value as PendingPublish;
+  const singleSegment = (text: unknown) =>
+    typeof text === "string" &&
+    text.length > 0 &&
+    path.basename(text) === text &&
+    !text.includes("/") &&
+    !text.includes("\\") &&
+    !text.includes("\0");
+  return (
+    validOutputFilename(ready.filename, view) &&
+    (ready.bytes === undefined ||
+      (typeof ready.bytes === "number" &&
+        Number.isSafeInteger(ready.bytes) &&
+        ready.bytes >= (view.file ? 0 : 1))) &&
+    (ready.source === undefined || singleSegment(ready.source)) &&
+    (ready.verify === undefined ||
+      (ready.verify === true &&
+        !view.file &&
+        ready.source === undefined))
+  );
 }
 
 const isText = (value: unknown): value is string => typeof value === "string";
@@ -303,6 +395,9 @@ async function readManifest(dir: string, id: string): Promise<SavedJob | null> {
       !isQuality(view.quality) ||
       (view.output !== undefined && !isOutput(view.output)) ||
       (view.resumable !== undefined && typeof view.resumable !== "boolean") ||
+      (saved.staged !== undefined && typeof saved.staged !== "boolean") ||
+      (saved.unverified !== undefined &&
+        (typeof saved.unverified !== "boolean" || (saved.unverified && view.status !== "error"))) ||
       (view.retryOf !== undefined && (!JOB_ID.test(view.retryOf) || view.retryOf === id)) ||
       !Number.isFinite(view.startedAt) ||
       view.startedAt <= 0
@@ -322,6 +417,11 @@ async function readManifest(dir: string, id: string): Promise<SavedJob | null> {
       return saved.finishedAt === null ? saved : null;
     }
     if (!["done", "error", "canceled"].includes(view.status)) return null;
+    if (saved.ready !== undefined) {
+      return view.status === "error" && saved.finishedAt === null && validReady(saved.ready, view)
+        ? saved
+        : null;
+    }
     if (
       typeof saved.finishedAt !== "number" ||
       !Number.isFinite(saved.finishedAt) ||
@@ -340,6 +440,498 @@ async function readManifest(dir: string, id: string): Promise<SavedJob | null> {
   } catch {
     return null;
   }
+}
+
+function findPublishedEntry(entries: Dirent[], job: Job) {
+  const candidates = entries.filter(
+    (entry) => entry.isFile() && (job.view.file || !isVideoScratch(entry.name)),
+  );
+  if (candidates.length !== 1) return null;
+  const [candidate] = candidates;
+  if (!candidate || !validOutputFilename(candidate.name, job.view)) return null;
+  const extras = entries.filter((entry) => entry.name !== candidate.name);
+  if (extras.some((entry) => job.view.file || !entry.isFile() || !isVideoScratch(entry.name))) {
+    return null;
+  }
+  return { candidate, extras };
+}
+
+type RecoveryOutcome =
+  | { kind: "done"; output: { filename: string; bytes: number }; extras: string[] }
+  | { kind: "keep"; reason: "io" | "unverified" }
+  | { kind: "none" };
+
+async function inspectUnverifiedOutput(job: Job, directory: string): Promise<RecoveryOutcome> {
+  let entries: Dirent[];
+  try {
+    if (!(await lstat(directory)).isDirectory()) return { kind: "none" };
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { kind: "none" }
+      : { kind: "keep", reason: "io" };
+  }
+  if (entries.length === 0) return { kind: "none" };
+  // Standalone scratch files belong to checkpoint recovery.
+  if (entries.every((entry) => entry.isFile() && isVideoScratch(entry.name))) {
+    return { kind: "none" };
+  }
+  const found = findPublishedEntry(entries, job);
+  if (!found) return { kind: "keep", reason: "unverified" };
+  const output = path.join(directory, found.candidate.name);
+  let details;
+  try {
+    details = await lstat(output);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { kind: "none" }
+      : { kind: "keep", reason: "io" };
+  }
+  if (!details.isFile() || details.size === 0 || (!desktop && details.size > previewMaxBytes)) {
+    return { kind: "none" };
+  }
+  try {
+    const handle = await open(output, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    await handle.close();
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { kind: "none" }
+      : { kind: "keep", reason: "io" };
+  }
+  const tools = await getTools();
+  if (!tools.info.ffmpeg) return { kind: "keep", reason: "io" };
+  const verdict = await verifyFile(directory, output, job.view.output ?? "mp4", tools);
+  if (verdict === "corrupt") return { kind: "none" };
+  if (verdict === "unavailable") return { kind: "keep", reason: "io" };
+  // Without durable proof of completed postprocessing, preserve the file without auto-publishing.
+  return { kind: "keep", reason: "unverified" };
+}
+
+async function recoverCompletedOutput(job: Job): Promise<RecoveryOutcome> {
+  if (job.view.status !== "running") return { kind: "none" };
+  const outputDir = dataDir(job);
+  if (!job.staged && !job.view.file) {
+    return inspectUnverifiedOutput(job, outputDir);
+  }
+
+  let entries: Dirent[] = [];
+  try {
+    if ((await lstat(outputDir)).isDirectory()) {
+      entries = await readdir(outputDir, { withFileTypes: true });
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return { kind: "keep", reason: "io" };
+    }
+  }
+
+  if (entries.length > 0) {
+    // Staged videos and direct files only enter `files/` after finishing verification.
+    const found = findPublishedEntry(entries, job);
+    if (found) {
+      const output = path.join(outputDir, found.candidate.name);
+      let details;
+      try {
+        details = await lstat(output);
+      } catch (error) {
+        return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+          ? { kind: "none" }
+          : { kind: "keep", reason: "io" };
+      }
+      if (
+        details.isFile() &&
+        (job.view.file || details.size > 0) &&
+        (desktop || details.size <= previewMaxBytes)
+      ) {
+        return {
+          kind: "done",
+          output: { filename: found.candidate.name, bytes: details.size },
+          extras: found.extras.map((entry) => entry.name),
+        };
+      }
+      return { kind: "none" };
+    }
+  }
+
+  // Without durable proof in `files/` or `ready`, keep unproved transfer outputs for inspection.
+  const staging = transferDir(job);
+  if (!job.view.file) {
+    return inspectUnverifiedOutput(job, staging);
+  }
+  const checkpoint = await inspectDirectCheckpoint(staging, job.view.url);
+  if (checkpoint === "unknown") return { kind: "keep", reason: "io" };
+  if (checkpoint === "present") return { kind: "none" };
+  try {
+    const part = await lstat(path.join(staging, "transfer.part"));
+    if (!part.isFile() || part.size === 0 || (!desktop && part.size > previewMaxBytes)) {
+      return { kind: "none" };
+    }
+    try {
+      await lstat(path.join(staging, "transfer.part.aria2"));
+      return { kind: "none" };
+    } catch (ariaError) {
+      return (ariaError as NodeJS.ErrnoException)?.code === "ENOENT"
+        ? { kind: "keep", reason: "unverified" }
+        : { kind: "keep", reason: "io" };
+    }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "ENOENT"
+      ? { kind: "none" }
+      : { kind: "keep", reason: "io" };
+  }
+}
+
+async function applyRecovery(job: Job, recovered: RecoveryOutcome) {
+  job.ownerPid = process.pid;
+  if (recovered.kind === "done") {
+    job.recoveryPending = false;
+    job.checkpointPending = false;
+    job.preserveFiles = false;
+    job.unverified = undefined;
+    job.finishedAt = Math.max(job.view.startedAt, Date.now());
+    job.view = terminalView(job, "done", null, recovered.output);
+    await Promise.all([
+      ...recovered.extras.map((name) =>
+        rm(path.join(dataDir(job), name), { force: true }).catch(() => undefined),
+      ),
+      rm(transferDir(job), { recursive: true, force: true }).catch(() => undefined),
+    ]);
+    await persist(job).catch(() => {
+      job.needsPersist = true;
+      job.persistRetryAt = Date.now() + 5000;
+    });
+    return;
+  }
+  if (recovered.kind === "keep" && recovered.reason === "io") {
+    job.recoveryPending = true;
+    job.checkpointPending = false;
+    job.preserveFiles = true;
+    job.finishedAt = null;
+    job.view = terminalView(job, "error", downloadMessages(job.locale).storage);
+    return;
+  }
+  if (recovered.kind === "keep") {
+    job.recoveryPending = false;
+    job.checkpointPending = false;
+    job.unverified = true;
+    job.preserveFiles = true;
+    job.finishedAt = Math.max(job.view.startedAt, Date.now());
+    job.view = terminalView(job, "error", downloadMessages(job.locale).interrupted);
+    await persist(job).catch(() => undefined);
+    return;
+  }
+  job.recoveryPending = false;
+  job.unverified = undefined;
+  job.preserveFiles = false;
+  job.finishedAt = Math.max(job.view.startedAt, Date.now());
+  job.view = terminalView(job, "error", downloadMessages(job.locale).interrupted);
+  const checkpoint = await inspectCheckpoint(job);
+  if (checkpoint === "present") {
+    job.checkpointPending = false;
+    job.view.resumable = true;
+  } else if (checkpoint === "unknown") {
+    job.checkpointPending = true;
+    job.preserveFiles = true;
+  } else {
+    job.checkpointPending = false;
+  }
+  await persist(job).catch(() => undefined);
+  if (checkpoint === "none") await discardFiles(job);
+  else if (checkpoint === "present" && (job.staged || job.view.file)) {
+    await rm(dataDir(job), { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+function serializeJob<T>(job: Job, task: () => Promise<T>): Promise<T> {
+  const run = job.serial.then(task);
+  job.serial = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function flushPersistUnlocked(job: Job, force = false) {
+  if (!job.needsPersist) return;
+  if (!force && Date.now() < job.persistRetryAt) return;
+  job.persistRetryAt = Date.now() + 5000;
+  try {
+    await persist(job);
+    job.needsPersist = false;
+  } catch {
+    // Keep trying until the storage error clears or shutdown flushes.
+  }
+}
+
+async function retryCheckpointUnlocked(job: Job) {
+  if (!job.checkpointPending) return;
+  const checkpoint = await inspectCheckpoint(job);
+  if (!job.checkpointPending || checkpoint === "unknown") return;
+  job.checkpointPending = false;
+  if (checkpoint === "present") {
+    job.preserveFiles = false;
+    job.view = { ...job.view, resumable: true };
+    await persist(job).catch(() => undefined);
+    if (job.staged || job.view.file) {
+      await rm(dataDir(job), { recursive: true, force: true }).catch(() => undefined);
+    }
+    return;
+  }
+  job.preserveFiles = false;
+  await discardFiles(job);
+}
+
+async function publishPendingUnlocked(job: Job) {
+  const ready = job.ready;
+  if (!ready) return;
+  const destDir = dataDir(job);
+  const dest = path.join(destDir, ready.filename);
+  const stageDir = transferDir(job);
+  const staged = path.join(stageDir, ready.source ?? ready.filename);
+  const finish = async (bytes: number) => {
+    job.ready = undefined;
+    job.preserveFiles = false;
+    job.unverified = undefined;
+    job.finishedAt = Math.max(job.view.startedAt, Date.now());
+    job.view = terminalView(job, "done", null, { filename: ready.filename, bytes });
+    await rm(stageDir, { recursive: true, force: true }).catch(() => undefined);
+    try {
+      await persist(job);
+      job.needsPersist = false;
+    } catch {
+      job.needsPersist = true;
+      job.persistRetryAt = Date.now() + 5000;
+    }
+  };
+  const markUnverified = async () => {
+    job.ready = undefined;
+    job.unverified = true;
+    job.preserveFiles = true;
+    job.finishedAt = Math.max(job.view.startedAt, Date.now());
+    job.view = terminalView(job, "error", downloadMessages(job.locale).interrupted);
+    await persist(job).catch(() => undefined);
+  };
+  const failClean = async (errorText: string) => {
+    job.ready = undefined;
+    job.preserveFiles = false;
+    job.unverified = undefined;
+    job.finishedAt = Math.max(job.view.startedAt, Date.now());
+    job.view = terminalView(job, "error", errorText);
+    await persist(job).catch(() => undefined);
+    await discardFiles(job);
+  };
+  const tryAlreadyPublished = async (expectedBytes: number) => {
+    let publishedStats;
+    try {
+      publishedStats = await lstat(dest);
+    } catch (destError) {
+      if ((destError as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await failClean(downloadMessages(job.locale).missingOutput);
+      }
+      return;
+    }
+    if (
+      !publishedStats.isFile() ||
+      publishedStats.size !== expectedBytes ||
+      (!job.view.file && publishedStats.size === 0) ||
+      (!desktop && publishedStats.size > previewMaxBytes)
+    ) {
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+    await finish(publishedStats.size);
+  };
+
+  if (ready.verify && ready.bytes !== undefined) {
+    if (job.view.file) {
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+    const verifiedBytes = ready.bytes;
+    let before;
+    try {
+      before = await lstat(staged);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await tryAlreadyPublished(verifiedBytes);
+      }
+      return;
+    }
+    if (!before.isFile() || before.size === 0 || before.size !== verifiedBytes) {
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+    let entries;
+    try {
+      entries = await readdir(stageDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await tryAlreadyPublished(verifiedBytes);
+      }
+      return;
+    }
+    const found = findPublishedEntry(entries, job);
+    if (!found || found.candidate.name !== ready.filename) {
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+    try {
+      const handle = await open(staged, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      await handle.close();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await tryAlreadyPublished(verifiedBytes);
+      }
+      return;
+    }
+    const tools = await getTools();
+    if (!tools.info.ffmpeg) return;
+    const verdict = await verifyFile(stageDir, staged, job.view.output ?? "mp4", tools);
+    if (verdict === "unavailable") return;
+    if (verdict === "corrupt") {
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+    let after;
+    try {
+      after = await lstat(staged);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await tryAlreadyPublished(verifiedBytes);
+      }
+      return;
+    }
+    if (!after.isFile() || after.size === 0 || after.size !== verifiedBytes) {
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+    if (!desktop && after.size > previewMaxBytes) {
+      await failClean(downloadMessages(job.locale).size);
+      return;
+    }
+    job.ready = { filename: ready.filename, bytes: verifiedBytes };
+    try {
+      await persist(job);
+      job.needsPersist = false;
+    } catch {
+      job.needsPersist = true;
+      job.persistRetryAt = Date.now() + 5000;
+    }
+  }
+
+  const activeReady = job.ready;
+  if (!activeReady) return;
+  if (activeReady.bytes === undefined) {
+    // Without the verified byte count, never auto-publish as done; keep valid candidates unverified.
+    if (!job.view.file) {
+      const stagedOutcome = await inspectUnverifiedOutput(job, stageDir);
+      if (stagedOutcome.kind === "keep" && stagedOutcome.reason === "io") return;
+      if (stagedOutcome.kind === "keep") {
+        await markUnverified();
+        return;
+      }
+      const destOutcome = await inspectUnverifiedOutput(job, destDir);
+      if (destOutcome.kind === "keep" && destOutcome.reason === "io") return;
+      if (destOutcome.kind === "keep") {
+        await markUnverified();
+        return;
+      }
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+    for (const candidate of [staged, dest]) {
+      try {
+        const stats = await lstat(candidate);
+        if (stats.isFile() && stats.size > 0 && (desktop || stats.size <= previewMaxBytes)) {
+          await markUnverified();
+          return;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+      }
+    }
+    await failClean(downloadMessages(job.locale).missingOutput);
+    return;
+  }
+
+  const expectedBytes = activeReady.bytes;
+  let stagedStats;
+  try {
+    stagedStats = await lstat(staged);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      await tryAlreadyPublished(expectedBytes);
+    }
+    return;
+  }
+  if (
+    !stagedStats.isFile() ||
+    stagedStats.size !== expectedBytes ||
+    (!job.view.file && stagedStats.size === 0)
+  ) {
+    await failClean(downloadMessages(job.locale).missingOutput);
+    return;
+  }
+  if (!desktop && stagedStats.size > previewMaxBytes) {
+    await failClean(downloadMessages(job.locale).size);
+    return;
+  }
+  if (!job.view.file) {
+    let entries;
+    try {
+      entries = await readdir(stageDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        await tryAlreadyPublished(expectedBytes);
+      }
+      return;
+    }
+    const found = findPublishedEntry(entries, job);
+    if (!found || found.candidate.name !== activeReady.filename) {
+      await failClean(downloadMessages(job.locale).missingOutput);
+      return;
+    }
+  }
+
+  try {
+    await mkdir(destDir, { mode: 0o700, recursive: true });
+    await rename(staged, dest);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (desktop && (code === "ENOSPC" || code === "EDQUOT")) {
+      await failClean(downloadMessages(job.locale).space);
+    }
+    return;
+  }
+  await finish(expectedBytes);
+}
+
+async function retryRecoveryUnlocked(job: Job) {
+  if (!job.recoveryPending) return;
+  const recovered = await recoverCompletedOutput({
+    ...job,
+    view: { ...job.view, status: "running" },
+  });
+  if (!job.recoveryPending || (recovered.kind === "keep" && recovered.reason === "io")) return;
+  await applyRecovery(job, recovered);
+}
+
+async function syncJob(job: Job, forcePersist: boolean) {
+  if (
+    !job.finishing &&
+    !job.recoveryPending &&
+    !job.ready &&
+    !job.checkpointPending &&
+    !job.needsPersist
+  ) {
+    return;
+  }
+  await serializeJob(job, async () => {
+    await retryRecoveryUnlocked(job);
+    await publishPendingUnlocked(job);
+    await retryCheckpointUnlocked(job);
+    await flushPersistUnlocked(job, forcePersist);
+  });
 }
 
 async function loadJobs() {
@@ -361,14 +953,15 @@ async function loadJobs() {
       if (job.ownerPid !== process.pid && ownerIsAlive(job.ownerPid)) continue;
       job.ownerPid = process.pid;
       store.nextQueueOrder = Math.max(store.nextQueueOrder, job.queueOrder! + 1);
+    } else if (job.ready) {
+      if (job.ownerPid !== process.pid && ownerIsAlive(job.ownerPid)) continue;
+      job.ownerPid = process.pid;
+      job.preserveFiles = true;
+      await publishPendingUnlocked(job);
     } else if (job.finishedAt === null) {
       if (ownerIsAlive(job.ownerPid)) continue;
-      job.view = terminalView(job, "error", downloadMessages(job.locale).interrupted);
-      if (await hasCheckpoint(job)) job.view.resumable = true;
-      job.finishedAt = Math.max(job.view.startedAt, Date.now());
-      await persist(job).catch(() => undefined);
+      await applyRecovery(job, await recoverCompletedOutput(job));
     }
-    if (job.view.status !== "done" && !job.view.resumable) await discardFiles(job);
     store.jobs.set(entry.name, job);
   }
 }
@@ -585,6 +1178,11 @@ function watchLines(stream: NodeJS.ReadableStream | null, onLine: (line: string)
 }
 
 function recordLine(job: Job, line: string, stdout: boolean) {
+  if (stdout && line.startsWith(livePrefix)) {
+    const state = parseLiveState(line.slice(livePrefix.length));
+    if (state) job.liveState = state;
+    return;
+  }
   if (stdout && line.startsWith(outputPrefix)) {
     try {
       const output = JSON.parse(line.slice(outputPrefix.length)) as unknown;
@@ -623,10 +1221,18 @@ function recordLine(job: Job, line: string, stdout: boolean) {
   }
 }
 
+function liveMessage(state: LiveRejection, messages: ReturnType<typeof downloadMessages>) {
+  if (state === "upcoming") return messages.upcoming;
+  if (state === "post_live") return messages.postLive;
+  return messages.live;
+}
+
 function explainFailure(job: Job): string {
   const messages = downloadMessages(job.locale);
   const detail = job.toolError;
   if (job.view.file) return detail ?? messages.fileFailed;
+  const live = job.liveState ?? liveStateFromError(detail);
+  if (live) return liveMessage(live, messages);
   if (!detail) return messages.failed;
   if (/sign[ -]?in|log[ -]?in|confirm you.re not a bot/i.test(detail)) return messages.restricted;
   if (/unavailable|private video|removed/i.test(detail)) return messages.unavailable;
@@ -636,37 +1242,97 @@ function explainFailure(job: Job): string {
   return detail;
 }
 
-async function inspectOutput(job: Job) {
-  if (job.outputs.length !== 1) return null;
-  const outputDir = dataDir(job);
-  const output = path.resolve(outputDir, job.outputs[0]!);
-  const filename = path.basename(output);
+type PublishOutcome =
+  | { kind: "done"; output: { filename: string; bytes: number } }
+  | { kind: "oversize" }
+  | { kind: "pending"; ready: PendingPublish }
+  | { kind: "missing" };
+
+async function inspectOutput(job: Job): Promise<PublishOutcome> {
+  if (job.outputs.length !== 1) return { kind: "missing" };
+  const stageDir = transferDir(job);
+  const output = job.view.file
+    ? job.fileOutput?.filename === job.outputs[0]
+      ? path.resolve(job.fileOutput.part)
+      : null
+    : path.resolve(stageDir, job.outputs[0]!);
+  if (!output) return { kind: "missing" };
+  const filename = job.view.file ? job.fileOutput!.filename : path.basename(output);
   if (
-    path.relative(outputDir, path.dirname(output)) !== "" ||
-    !validOutputFilename(filename, job.view)
-  )
-    return null;
+    path.relative(stageDir, path.dirname(output)) !== "" ||
+    !validOutputFilename(filename, job.view) ||
+    (!job.view.file && isVideoScratch(filename))
+  ) {
+    return { kind: "missing" };
+  }
+  const source = path.basename(output);
+  const trustedBytes = job.view.file
+    ? job.fileOutput?.bytes
+    : job.verifiedOutput?.filename === filename
+      ? job.verifiedOutput.bytes
+      : undefined;
+  if (!job.view.file && job.verifyPending?.filename === filename) {
+    return {
+      kind: "pending",
+      ready: {
+        filename,
+        ...(job.verifyPending.bytes !== undefined ? { bytes: job.verifyPending.bytes } : {}),
+        verify: true,
+      },
+    };
+  }
+  if (trustedBytes === undefined) {
+    return job.view.file
+      ? { kind: "missing" }
+      : { kind: "pending", ready: { filename, verify: true } };
+  }
+  let bytes: number;
   try {
-    if (!(await lstat(outputDir)).isDirectory()) return null;
-    const entries = await readdir(outputDir, { withFileTypes: true });
-    const extras = entries.filter((entry) => entry.name !== filename);
-    if (
-      extras.some(
-        (entry) =>
-          !job.view.resumable || job.view.file || !entry.isFile() || !isVideoScratch(entry.name),
-      )
-    )
-      return null;
+    if (!(await lstat(stageDir)).isDirectory()) return { kind: "missing" };
+    if (!job.view.file) {
+      const entries = await readdir(stageDir, { withFileTypes: true });
+      const found = findPublishedEntry(entries, job);
+      if (!found || found.candidate.name !== filename) return { kind: "missing" };
+    }
     const details = await lstat(output);
-    if (!details.isFile() || (!job.view.file && details.size === 0)) return null;
-    await Promise.all(
-      extras.map(({ name }) =>
-        rm(path.join(outputDir, name), { force: true }).catch(() => undefined),
-      ),
-    );
-    return { filename, bytes: details.size };
-  } catch {
-    return null;
+    if (!details.isFile() || (!job.view.file && details.size === 0)) return { kind: "missing" };
+    if (details.size !== trustedBytes) return { kind: "missing" };
+    if (!desktop && details.size > previewMaxBytes) return { kind: "oversize" };
+    bytes = details.size;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") return { kind: "missing" };
+    if (desktop && (code === "ENOSPC" || code === "EDQUOT")) {
+      job.diskWriteFailed = true;
+      return { kind: "missing" };
+    }
+    return {
+      kind: "pending",
+      ready: {
+        filename,
+        bytes: trustedBytes,
+        ...(source !== filename ? { source } : {}),
+      },
+    };
+  }
+  try {
+    await mkdir(dataDir(job), { mode: 0o700, recursive: true });
+    await rename(output, path.join(dataDir(job), filename));
+    return { kind: "done", output: { filename, bytes } };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (desktop && (code === "ENOSPC" || code === "EDQUOT")) {
+      job.diskWriteFailed = true;
+      return { kind: "missing" };
+    }
+    return {
+      kind: "pending",
+      ready: {
+        filename,
+        bytes,
+        ...(source !== filename ? { source } : {}),
+      },
+    };
   }
 }
 
@@ -680,74 +1346,111 @@ async function diskIsLow(directory: string) {
   }
 }
 
-async function previewIsOverSize(directory: string) {
+async function previewIsOverSize(job: Job) {
   let bytes = 0;
-  try {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const item = await lstat(path.join(directory, entry.name)).catch(() => null);
-      bytes += item?.size ?? 0;
-      if (bytes > previewMaxBytes) return true;
+  for (const directory of [transferDir(job), dataDir(job)]) {
+    try {
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const item = await lstat(path.join(directory, entry.name)).catch(() => null);
+        bytes += item?.size ?? 0;
+        if (bytes > previewMaxBytes) return true;
+      }
+    } catch {
+      // A finished or canceled job may already have removed its staging directory.
     }
-  } catch {
-    // A finished or canceled job may already have removed its staging directory.
   }
   return false;
 }
 
 async function finishJob(job: Job, code: number | null, signal: NodeJS.Signals | null) {
-  const messages = downloadMessages(job.locale);
-  const toolFailed = code !== 0 || signal !== null || job.toolError !== null;
-  const diskFull =
-    job.stopReason === "space" || (!job.stopReason && toolFailed && job.diskWriteFailed);
-  const result = !job.stopReason && !toolFailed ? await inspectOutput(job) : null;
-
-  let view: JobView;
-  if (job.stopReason === "cancel") {
-    view = terminalView(job, "canceled", null);
-  } else if (diskFull) {
-    view = terminalView(job, "error", messages.space);
-  } else if (job.stopReason) {
-    const key = job.stopReason === "shutdown" ? "interrupted" : job.stopReason;
-    view = terminalView(job, "error", messages[key]);
-  } else if (toolFailed) {
-    view = terminalView(job, "error", explainFailure(job));
-  } else if (!result || (!desktop && result.bytes > previewMaxBytes)) {
-    view = terminalView(job, "error", result ? messages.size : messages.missingOutput);
-  } else {
-    view = terminalView(job, "done", null, result);
-  }
-
   job.committing = true;
-  const finishedAt = Math.max(job.view.startedAt, Date.now());
-  if (
-    view.status === "error" &&
-    !diskFull &&
-    (toolFailed || job.stopReason === "shutdown") &&
-    (await hasCheckpoint(job))
-  ) {
-    view.resumable = true;
-  }
-  if (diskFull) {
-    await discardFiles(job);
-  }
-  try {
-    await persist(job, view, finishedAt);
-  } catch {
-    if (view.status !== "canceled" && !diskFull)
-      view = terminalView(job, "error", messages.storage);
-  }
-  if (view.status !== "done" && !diskFull) {
-    if (!view.resumable) await discardFiles(job);
-    else if (job.view.file)
-      await rm(dataDir(job), { recursive: true, force: true }).catch(() => undefined);
-  } else if (view.status === "done" && job.view.file) {
-    await rm(transferDir(job), { recursive: true, force: true }).catch(() => undefined);
-  }
-  job.finishedAt = finishedAt;
-  job.view = view;
-  // Only the job holding the slot may release it.
-  if (store.active === job) store.active = null;
+  job.finishing = true;
+  await serializeJob(job, async () => {
+    try {
+      const messages = downloadMessages(job.locale);
+      const toolFailed = code !== 0 || signal !== null || job.toolError !== null;
+      const publish = !job.stopReason && !toolFailed ? await inspectOutput(job) : null;
+      const diskFull =
+        job.stopReason === "space" ||
+        (!job.stopReason && (toolFailed || publish?.kind === "missing") && job.diskWriteFailed);
+
+      let view: JobView;
+      let ready: PendingPublish | undefined;
+      let finishedAt: number | null = Math.max(job.view.startedAt, Date.now());
+      let preserveFiles = false;
+      if (job.stopReason === "cancel") {
+        view = terminalView(job, "canceled", null);
+      } else if (diskFull) {
+        view = terminalView(job, "error", messages.space);
+      } else if (job.stopReason) {
+        const key = job.stopReason === "shutdown" ? "interrupted" : job.stopReason;
+        view = terminalView(job, "error", messages[key]);
+      } else if (toolFailed) {
+        view = terminalView(job, "error", explainFailure(job));
+      } else if (!publish || publish.kind === "missing") {
+        view = terminalView(
+          job,
+          "error",
+          job.liveState ? liveMessage(job.liveState, messages) : messages.missingOutput,
+        );
+      } else if (publish.kind === "oversize") {
+        view = terminalView(job, "error", messages.size);
+      } else if (publish.kind === "pending") {
+        view = terminalView(job, "error", messages.storage);
+        ready = publish.ready;
+        finishedAt = null;
+        preserveFiles = true;
+      } else {
+        view = terminalView(job, "done", null, publish.output);
+      }
+
+      let checkpointPending = false;
+      if (
+        view.status === "error" &&
+        !diskFull &&
+        !preserveFiles &&
+        (toolFailed || job.stopReason === "shutdown")
+      ) {
+        const checkpoint = await inspectCheckpoint(job);
+        if (checkpoint === "present") view.resumable = true;
+        else if (checkpoint === "unknown") {
+          checkpointPending = true;
+          preserveFiles = true;
+        }
+      }
+      if (diskFull) {
+        await discardFiles(job);
+      }
+      let persisted = true;
+      try {
+        await persist(job, view, finishedAt, ready, job.unverified);
+      } catch {
+        persisted = false;
+        // Keep a verified finished file savable even when the manifest could not be updated.
+        if (view.status !== "done" && view.status !== "canceled" && !diskFull && !ready)
+          view = terminalView(job, "error", messages.storage);
+      }
+      if (view.status !== "done" && !diskFull && !preserveFiles) {
+        if (!view.resumable) await discardFiles(job);
+        else if (job.staged || job.view.file)
+          await rm(dataDir(job), { recursive: true, force: true }).catch(() => undefined);
+      } else if (view.status === "done") {
+        await rm(transferDir(job), { recursive: true, force: true }).catch(() => undefined);
+      }
+      job.ready = ready;
+      job.checkpointPending = checkpointPending;
+      job.preserveFiles = preserveFiles;
+      job.finishedAt = finishedAt;
+      job.view = view;
+      job.needsPersist = !persisted && (view.status === "done" || Boolean(ready));
+      job.persistRetryAt = job.needsPersist ? Date.now() + 5000 : 0;
+    } finally {
+      job.finishing = false;
+      // Only the job holding the slot may release it.
+      if (store.active === job) store.active = null;
+    }
+  });
 }
 
 function trackChild(job: Job, child: ChildProcess | null) {
@@ -760,7 +1463,7 @@ function trackChild(job: Job, child: ChildProcess | null) {
 }
 
 function runVideoDownload(job: Job, tools: ResolvedTools) {
-  const outputDir = dataDir(job);
+  const staging = transferDir(job);
   const { url, quality, output = "mp4" } = job.view;
   const child = spawn(
     tools.command,
@@ -779,16 +1482,18 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
       "--progress-template",
       `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s`,
       "--print",
+      `pre_process:${livePrefix}${LIVE_PRINT_TEMPLATE}`,
+      "--print",
       `after_move:${outputPrefix}%(filepath)j`,
       "-P",
-      outputDir,
+      staging,
       "-o",
       videoFilename(output, quality),
       "--",
       url,
     ],
     {
-      cwd: outputDir,
+      cwd: staging,
       env: tools.env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: !windows,
@@ -809,43 +1514,128 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
     });
   }).then(async (result) => {
     if (result.code !== 0 || result.signal || job.toolError || job.stopReason) return result;
-    return (await verifyOutput(job, tools)) ? result : { code: 1, signal: null };
+    return (await verifyOutput(job, tools)) === "invalid" ? { code: 1, signal: null } : result;
   });
 }
 
-// Reads every packet of the reported file, the same check the CLI makes before saving.
-async function verifyOutput(job: Job, tools: ResolvedTools) {
-  if (job.outputs.length !== 1) return true;
-  const outputDir = dataDir(job);
-  const output = path.resolve(outputDir, job.outputs[0]!);
-  // inspectOutput rejects any other path or name, so only check a file it can accept.
-  if (
-    path.relative(outputDir, path.dirname(output)) !== "" ||
-    !validOutputFilename(path.basename(output), job.view)
-  )
-    return true;
-  const { command, args } = toolCommand(tools.ffmpeg, verifyArgs(output, job.view.output ?? "mp4"));
+// Reads every packet of a media file without writing anything.
+async function verifyFile(
+  outputDir: string,
+  output: string,
+  outputMode: Output,
+  tools: ResolvedTools,
+  job?: Job,
+): Promise<"valid" | "corrupt" | "unavailable"> {
+  const { command, args } = toolCommand(tools.ffmpeg, verifyArgs(output, outputMode));
   const child = spawn(command, args, {
     cwd: outputDir,
     env: tools.env,
-    stdio: "ignore",
+    stdio: ["ignore", "ignore", "pipe"],
     detached: !windows,
     windowsHide: true,
   });
-  trackChild(job, child);
-  const passed = await new Promise<boolean>((resolve) => {
-    child.once("error", () => resolve(false));
-    child.once("close", (code, signal) => resolve(code === 0 && signal === null));
+  if (job) trackChild(job, child);
+  let stderr = "";
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => {
+    if (stderr.length < 16_384) stderr += chunk;
   });
-  trackChild(job, null);
-  if (!passed && !job.stopReason) job.toolError = downloadMessages(job.locale).missingOutput;
-  return passed;
+  const verdict = await new Promise<"valid" | "corrupt" | "unavailable">((resolve) => {
+    child.once("error", () => resolve("unavailable"));
+    child.once("close", (code, signal) => {
+      if (code === 0 && signal === null) resolve("valid");
+      else if (signal !== null) resolve("unavailable");
+      else resolve(classifyVerifyFailure(stderr));
+    });
+  });
+  if (job) trackChild(job, null);
+  return verdict;
+}
+
+async function measureStagedFile(
+  output: string,
+): Promise<{ kind: "ok"; bytes: number } | { kind: "invalid" } | { kind: "unavailable" }> {
+  try {
+    const stats = await lstat(output);
+    return stats.isFile() && stats.size > 0
+      ? { kind: "ok", bytes: stats.size }
+      : { kind: "invalid" };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "invalid" };
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(output, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const stats = await handle.stat();
+    return stats.isFile() && stats.size > 0
+      ? { kind: "ok", bytes: stats.size }
+      : { kind: "invalid" };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT" || code === "ELOOP" || code === "EISDIR" || code === "ENOTDIR") {
+      return { kind: "invalid" };
+    }
+    return { kind: "unavailable" };
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+// Reads every packet of the reported file, the same check the CLI makes before saving.
+async function verifyOutput(
+  job: Job,
+  tools: ResolvedTools,
+): Promise<"valid" | "pending" | "invalid"> {
+  if (job.outputs.length !== 1) return "valid";
+  const staging = transferDir(job);
+  const output = path.resolve(staging, job.outputs[0]!);
+  const filename = path.basename(output);
+  // inspectOutput rejects any other path or name, so only check a file it can accept.
+  if (
+    path.relative(staging, path.dirname(output)) !== "" ||
+    !validOutputFilename(filename, job.view) ||
+    isVideoScratch(filename)
+  )
+    return "valid";
+  const before = await measureStagedFile(output);
+  if (job.stopReason) return "invalid";
+  if (before.kind === "invalid") {
+    job.toolError = downloadMessages(job.locale).missingOutput;
+    return "invalid";
+  }
+  const beforeSize = before.kind === "ok" ? before.bytes : null;
+  const verdict = await verifyFile(staging, output, job.view.output ?? "mp4", tools, job);
+  if (job.stopReason) return "invalid";
+  if (verdict === "corrupt") {
+    job.toolError = downloadMessages(job.locale).missingOutput;
+    return "invalid";
+  }
+  if (verdict === "unavailable" || beforeSize === null) {
+    job.verifyPending = beforeSize !== null ? { filename, bytes: beforeSize } : { filename };
+    return "pending";
+  }
+  try {
+    const after = await lstat(output);
+    if (!after.isFile() || after.size === 0 || after.size !== beforeSize) {
+      if (!job.stopReason) job.toolError = downloadMessages(job.locale).missingOutput;
+      return "invalid";
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      if (!job.stopReason) job.toolError = downloadMessages(job.locale).missingOutput;
+      return "invalid";
+    }
+    job.verifyPending = { filename, bytes: beforeSize };
+    return "pending";
+  }
+  job.verifiedOutput = { filename, bytes: beforeSize };
+  return "valid";
 }
 
 async function runFileDownload(job: Job, tools: ResolvedTools) {
   const messages = downloadMessages(job.locale);
   try {
-    const { filename, part } = await downloadDirectFile({
+    const { filename, part, bytes } = await downloadDirectFile({
       url: job.view.url,
       directory: transferDir(job),
       curl: tools.curl,
@@ -866,7 +1656,7 @@ async function runFileDownload(job: Job, tools: ResolvedTools) {
       },
     });
     if (!job.stopReason) {
-      await rename(part, path.join(dataDir(job), filename));
+      job.fileOutput = { filename, part, bytes };
       job.outputs.push(filename);
     }
     return { code: 0, signal: null };
@@ -898,14 +1688,13 @@ function startDownloader(job: Job, tools: ResolvedTools) {
   const outputDir = dataDir(job);
   const transfer = job.view.file ? runFileDownload(job, tools) : runVideoDownload(job, tools);
 
-  const storageCheck = desktop ? diskIsLow : previewIsOverSize;
   const storageLimitReason = desktop ? "space" : "size";
   let checking = false;
   const storageTimer = setInterval(async () => {
     if (checking || job.view.status !== "running") return;
     checking = true;
     try {
-      const shouldStop = await storageCheck(outputDir);
+      const shouldStop = desktop ? await diskIsLow(outputDir) : await previewIsOverSize(job);
       if (shouldStop && store.active === job) stopJob(job, storageLimitReason);
     } finally {
       checking = false;
@@ -935,6 +1724,7 @@ function newJob(url: string, settings: Settings, locale: Locale, queueOrder?: nu
       schema: 1,
       ownerPid: process.pid,
       finishedAt: null,
+      staged: true,
       queueOrder,
       locale,
       view: {
@@ -979,19 +1769,31 @@ function asStorageError(error: unknown, locale: Locale) {
 }
 
 async function prepareFiles(job: Job) {
-  const staging = dataDir(job);
+  const outputDir = dataDir(job);
+  const staging = transferDir(job);
+  await mkdir(outputDir, { mode: 0o700, recursive: true });
   await mkdir(staging, { mode: 0o700, recursive: true });
-  if (!(await lstat(staging)).isDirectory()) throw new Error("Invalid download directory");
+  if (!(await lstat(outputDir)).isDirectory() || !(await lstat(staging)).isDirectory()) {
+    throw new Error("Invalid download directory");
+  }
   if (!job.view.file) {
-    // An interrupted merge or conversion can leave a cut-off file under its final
-    // name, which yt-dlp would report as already downloaded. Only resumable
-    // download leftovers stay.
+    // Migrate resumable leftovers from legacy `files/` into `transfer/` and clear incomplete files.
+    for (const entry of await readdir(outputDir, { withFileTypes: true })) {
+      const source = path.join(outputDir, entry.name);
+      if (entry.isFile() && isVideoScratch(entry.name)) {
+        await rename(source, path.join(staging, entry.name));
+      } else {
+        await rm(source, { recursive: true, force: true });
+      }
+    }
+    // Keep resumable fragments in staging while clearing cut-off files left under final names.
     for (const entry of await readdir(staging, { withFileTypes: true })) {
       if (entry.isFile() && isVideoScratch(entry.name)) continue;
       await rm(path.join(staging, entry.name), { recursive: true, force: true });
     }
+    job.staged = true;
   }
-  if (desktop && (await diskIsLow(staging))) {
+  if (desktop && (await diskIsLow(outputDir))) {
     throw new DownloadError(downloadMessages(job.locale).space, 507);
   }
 }
@@ -1067,8 +1869,17 @@ async function launchQueued(job: Job) {
     if (job.stopReason === "cancel") return;
     const failure = asStorageError(error, job.locale);
     const view = terminalView(job, "error", failure.message);
-    if (failure.status !== 507 && (await hasCheckpoint(job))) view.resumable = true;
-    else await discardFiles(job);
+    const checkpoint = failure.status === 507 ? "none" : await inspectCheckpoint(job);
+    if (checkpoint === "present") {
+      job.checkpointPending = false;
+      view.resumable = true;
+    } else if (checkpoint === "unknown") {
+      job.checkpointPending = true;
+      job.preserveFiles = true;
+    } else {
+      job.checkpointPending = false;
+      await discardFiles(job);
+    }
     const finishedAt = Math.max(job.view.startedAt, Date.now());
     await persist(job, view, finishedAt).catch(() => undefined);
     job.view = view;
@@ -1287,12 +2098,21 @@ export async function retryJob(id: string, lang?: unknown) {
     );
     if (activeRetry) return activeRetry.view;
     requireCapacity(1, locale);
-    if (status === "error" && original.view.resumable) {
+    if (
+      status === "error" &&
+      !original.unverified &&
+      original.view.error !== downloadMessages(original.locale).space &&
+      (!original.preserveFiles || original.checkpointPending || original.view.resumable)
+    ) {
       const finishedAt = original.finishedAt;
       // The expiry sweep must leave this directory alone while it is requeued.
       original.finishedAt = null;
       try {
-        if (await hasCheckpoint(original)) {
+        const checkpoint = await inspectCheckpoint(original);
+        if (checkpoint === "unknown") {
+          throw new DownloadError(downloadMessages(locale).storage, 500);
+        }
+        if (checkpoint === "present") {
           const view: JobView = {
             ...original.view,
             status: "queued",
@@ -1305,6 +2125,7 @@ export async function retryJob(id: string, lang?: unknown) {
               ownerPid: process.pid,
               locale,
               finishedAt: null,
+              ...(original.staged ? { staged: true } : {}),
               queueOrder: store.nextQueueOrder++,
               view,
             },
@@ -1341,6 +2162,7 @@ async function locateFile(job: Job) {
 }
 
 async function currentView(job: Job) {
+  await syncJob(job, false);
   if (job.view.status === "done" && !(await locateFile(job))) {
     return terminalView(job, "error", downloadMessages(job.locale).missingFile);
   }
@@ -1367,6 +2189,7 @@ export async function openJobFile(id: string, locale: Locale = "zh"): Promise<Re
   const missing = () => jobJson({ error: downloadMessages(locale).missingFile }, 404);
   const job = await findJob(id);
   if (!job) return missing();
+  await syncJob(job, true);
   const output = await locateFile(job);
   if (!output) return missing();
   const { filename, filePath, bytes } = output;
@@ -1408,9 +2231,11 @@ export async function shutdownDownloads() {
   store.pruneTimer = null;
   await store.mutations;
   const job = store.active;
-  if (!job) return;
-  stopJob(job, "shutdown");
-  await job.settled;
+  if (job) {
+    stopJob(job, "shutdown");
+    await job.settled;
+  }
+  await Promise.all([...store.jobs.values()].map((item) => syncJob(item, true)));
 }
 
 const shutdownKey = Symbol.for("luopian.shutdownDownloads");

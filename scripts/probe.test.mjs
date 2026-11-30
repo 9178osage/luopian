@@ -8,6 +8,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 const privateVideo = "Priv0123456";
 const slowVideo = "Slow0123456";
 const stubbornVideo = "Stub0123456";
+const liveVideo = "Live0123456";
+const upcomingVideo = "Upcm0123456";
+const postLiveVideo = "Post0123456";
+const earlyUpcomingVideo = "EUpc0123456";
+const earlyLiveVideo = "ELiv0123456";
+const replayVideo = "Rply0123456";
+const emptyVideo = "Empt0123456";
 let root;
 let marker;
 let stubbornMarker;
@@ -51,7 +58,26 @@ if (url.searchParams.get("v") === "${slowVideo}") {
     `process.on("SIGTERM", () => {}); setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(stubbornMarker)}, "x"), 1500)`,
   )}], { stdio: "ignore" });
   setInterval(() => {}, 1000);
+} else if (url.searchParams.get("v") === "${liveVideo}") {
+  console.log(JSON.stringify({ is_live: true, live_status: "is_live" }));
+} else if (url.searchParams.get("v") === "${upcomingVideo}") {
+  console.log(JSON.stringify({ is_live: false, live_status: "is_upcoming" }));
+} else if (url.searchParams.get("v") === "${postLiveVideo}") {
+  console.log(JSON.stringify({ is_live: false, live_status: "post_live" }));
+} else if (url.searchParams.get("v") === "${earlyUpcomingVideo}") {
+  console.error("ERROR: [youtube] ${earlyUpcomingVideo}: This live event will begin in 2 hours.");
+  process.exit(1);
+} else if (url.searchParams.get("v") === "${earlyLiveVideo}") {
+  console.error("ERROR: [youtube] ${earlyLiveVideo}: Live stream recording is not available.");
+  process.exit(1);
+} else if (url.searchParams.get("v") === "${emptyVideo}") {
+  // Simulates yt-dlp exiting 0 without printing anything.
 } else {
+  console.log(JSON.stringify(
+    url.searchParams.get("v") === "${replayVideo}"
+      ? { is_live: false, live_status: "was_live" }
+      : {},
+  ));
   console.log(JSON.stringify({
     title: "Preview title",
     thumbnail: isBilibili ? "http://i1.hdslb.com/cover.jpg" : "http://127.0.0.1/secret.jpg",
@@ -140,4 +166,25 @@ test("a helper that ignores SIGTERM is killed after yt-dlp exits", { timeout: 10
   await assert.rejects(pending, { status: 504 });
   await sleep(2000);
   await assert.rejects(access(stubbornMarker), { code: "ENOENT" });
+});
+
+test("preview rejects live states with specific messages while allowing replays", async () => {
+  for (const [id, lang, expected] of [
+    [liveVideo, "zh", /正在进行的直播/],
+    [upcomingVideo, "en", /not started yet/i],
+    [postLiveVideo, "zh", /回放处理中，请稍后重试/],
+    [earlyUpcomingVideo, "zh", /直播尚未开播/],
+    [earlyLiveVideo, "en", /Live streams cannot be downloaded/i],
+  ]) {
+    await assert.rejects(probeVideo(`https://youtu.be/${id}`, lang), {
+      status: 422,
+      message: expected,
+    });
+  }
+  const replay = await probeVideo(`https://youtu.be/${replayVideo}`, "en");
+  assert.equal(replay.title, "Preview title");
+  await assert.rejects(probeVideo(`https://youtu.be/${emptyVideo}`, "en"), {
+    status: 502,
+    message: /Couldn’t preview this video/,
+  });
 });

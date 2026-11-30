@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  truncate,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +21,7 @@ import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
+import { LIVE_MATCH_FILTER } from "../shared/video.mjs";
 import { guardStudioMutation, readDownloadRequest } from "../src/lib/downloader/request-guard.ts";
 
 const exec = promisify(execFile);
@@ -26,9 +38,19 @@ const silentVideo = "Sil01234567";
 const wrongOutput = "Wrong012345";
 const cutMerge = "Merge012345";
 const cutOff = "CutOff01234";
+const lockedScratchResume = "Lock0123456";
+const liveVideo = "Live0123456";
+const upcomingVideo = "Upcm0123456";
+const postLiveVideo = "Post0123456";
+const earlyUpcomingVideo = "EUpc0123456";
+const earlyLiveVideo = "ELiv0123456";
+const replayVideo = "Rply0123456";
+const missingLiveVideo = "Miss0123456";
+const emptyExitVideo = "Empt0123456";
 const biliId = "BV1xx411c7mD";
 const biliPart = `https://www.bilibili.com/video/${biliId}?p=2`;
 const biliHanging = `https://www.bilibili.com/video/${biliId}?p=3`;
+const biliPlaylist = `https://www.bilibili.com/video/${biliId}?p=4`;
 const largeBytes = 2 * 1024 ** 3 + 1;
 const ampleDisk = { bavail: 1_000_000n, bsize: 4096n };
 const lowDisk = { bavail: 100_000n, bsize: 4096n };
@@ -53,21 +75,47 @@ if (args.length === 1) {
   process.exit(0);
 }
 if (args[0] === "-nostdin") {
-  // The finished-file check: reject files the fixture wrote as cut off.
+  // The finished-file check: reject files the fixture wrote as cut off,
+  // and classify permission or opaque failures distinctly.
   const input = args[args.indexOf("-i") + 1];
   await appendFile(path.join(path.dirname(process.argv[1]), "verified.log"), path.basename(input) + "\\n");
-  const file = await open(input);
+  let file;
+  try {
+    file = await open(input);
+  } catch (error) {
+    if (error?.code === "EACCES" || error?.code === "EPERM") {
+      process.stderr.write("Error opening input: Permission denied\\n");
+      process.exit(243);
+    }
+    throw error;
+  }
   const { buffer } = await file.read({ buffer: Buffer.alloc(7), position: 0 });
   await file.close();
-  process.exit(buffer.toString() === "cut-off" ? 1 : 0);
+  const marker = buffer.toString();
+  if (marker === "cut-off") {
+    process.stderr.write("Invalid data found when processing input\\n");
+    process.exit(1);
+  }
+  if (marker === "no-perm") {
+    process.stderr.write("Error opening input: Permission denied\\n");
+    process.exit(243);
+  }
+  if (marker === "opaque-") {
+    process.exit(1);
+  }
+  process.exit(0);
 }
 if (!args.includes("--ignore-config") || !args.includes("--no-playlist")) {
   console.error("ERROR: Expected a single video");
   process.exit(6);
 }
+if (args[args.indexOf("--match-filter") + 1] !== ${JSON.stringify(LIVE_MATCH_FILTER)}) {
+  console.error("ERROR: Expected live stream filter");
+  process.exit(10);
+}
 const dir = args[args.indexOf("-P") + 1];
 const url = new URL(args.at(-1));
-if (url.hostname === "www.bilibili.com" && (![${JSON.stringify(biliPart)}, ${JSON.stringify(biliHanging)}].includes(url.href) || args.includes("--remote-components"))) {
+if (url.hostname === "www.bilibili.com" && (![${JSON.stringify(biliPart)}, ${JSON.stringify(biliHanging)}, ${JSON.stringify(biliPlaylist)}].includes(url.href) || args.includes("--remote-components"))) {
   console.error("ERROR: Expected the original Bilibili part without YouTube-specific flags");
   process.exit(7);
 }
@@ -110,6 +158,16 @@ if (id === "${hanging}" || url.href === "${biliHanging}") {
     console.error("ERROR: Postprocessing: Conversion failed!");
     process.exitCode = 1;
   }
+} else if (id === "${lockedScratchResume}") {
+  const stream = path.join(dir, "片段 [" + id + "].f137.mp4");
+  if (existsSync(stream) && args.includes("--continue")) {
+    await writeFile(output, "synthetic video");
+    console.log("luopian-file:" + JSON.stringify(output));
+  } else {
+    await writeFile(stream, "finished stream");
+    console.error("ERROR: Postprocessing: Conversion failed!");
+    process.exitCode = 1;
+  }
 } else if (id === "${cutOff}") {
   await writeFile(output, "cut-off video");
   console.log("luopian-file:" + JSON.stringify(output));
@@ -124,7 +182,26 @@ if (id === "${hanging}" || url.href === "${biliHanging}") {
     console.error("ERROR: Connection reset by peer");
     process.exitCode = 1;
   }
+} else if (id === "${liveVideo}") {
+  console.log('luopian-live:{"is_live":true,"live_status":"is_live"}');
+} else if (id === "${upcomingVideo}") {
+  console.log('luopian-live:{"is_live":false,"live_status":"is_upcoming"}');
+} else if (id === "${postLiveVideo}") {
+  console.log('luopian-live:{"is_live":false,"live_status":"post_live"}');
+} else if (id === "${earlyUpcomingVideo}") {
+  console.error("ERROR: [youtube] ${earlyUpcomingVideo}: This live event will begin in 2 hours.");
+  process.exitCode = 1;
+} else if (id === "${earlyLiveVideo}") {
+  console.error("ERROR: [youtube] ${earlyLiveVideo}: Live stream recording is not available.");
+  process.exitCode = 1;
+} else if (id === "${emptyExitVideo}" || url.href === "${biliPlaylist}") {
+  // Simulates yt-dlp exiting 0 with no output (or breaking on Bilibili playlist items).
 } else {
+  if (id === "${replayVideo}") {
+    console.log('luopian-live:{"is_live":false,"live_status":"was_live"}');
+  } else if (id === "${missingLiveVideo}") {
+    console.log("luopian-live:{}");
+  }
   await writeFile(output, "synthetic video");
   if (id === "${largeVideo}") await truncate(output, ${largeBytes});
   console.log("luopian-progress:55%|3 MiB/s|00:01");
@@ -1011,3 +1088,2541 @@ await engine.shutdownDownloads();`;
   assert.equal(recovered.get(running), "error");
   assert.ok(["queued", "running"].includes(recovered.get(queued)), stdout);
 });
+
+portable(
+  "final manifest write failure keeps a verified video savable immediately, heals manifest in-service, and recovers on restart without FFmpeg",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const rename = fs.rename;
+    let blockPersist = true;
+    const blockedTargets = new Map();
+    const failing = t.mock.method(fs, "rename", async (from, to) => {
+      if (blockPersist && typeof to === "string" && path.basename(to) === jobManifest) {
+        const saved = JSON.parse(await readFile(from, "utf8"));
+        if (saved?.view?.status === "done") {
+          blockedTargets.set(saved.view.id, to);
+          throw Object.assign(new Error("I/O error"), { code: "EIO" });
+        }
+      }
+      return rename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      failing.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // 1. While manifest writes are still failing, immediate save succeeds and disk still says running.
+    const first = await engine.startJob(input(good));
+    const firstDone = await waitFor(first, (item) => item.status !== "running");
+    assert.equal(firstDone.status, "done");
+    const firstManifest = blockedTargets.get(firstDone.id);
+    assert.ok(firstManifest, "expected final manifest write to fail");
+    const immediate = await engine.openJobFile(firstDone.id);
+    assert.equal(immediate.status, 200);
+    assert.equal(await immediate.text(), "synthetic video");
+    assert.equal(JSON.parse(await readFile(firstManifest, "utf8")).view.status, "running");
+
+    // 2. Once storage recovers, the next save heals the manifest in-service without restarting.
+    blockPersist = false;
+    const healed = await engine.openJobFile(firstDone.id);
+    assert.equal(healed.status, 200);
+    await healed.body.cancel();
+    assert.equal(JSON.parse(await readFile(firstManifest, "utf8")).view.status, "done");
+
+    // 3. If writes stay broken until restart (even without FFmpeg), restart still recovers it.
+    blockPersist = true;
+    const second = await engine.startJob(input(good));
+    const secondDone = await waitFor(second, (item) => item.status !== "running");
+    assert.equal(secondDone.status, "done");
+    const secondManifest = blockedTargets.get(secondDone.id);
+    assert.ok(secondManifest, "expected second manifest write to fail");
+    assert.equal(JSON.parse(await readFile(secondManifest, "utf8")).view.status, "running");
+
+    failing.mock.restore();
+    syncBuiltinESMExports();
+
+    const checkScript = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(secondDone.id)});
+const file = await engine.openJobFile(${JSON.stringify(secondDone.id)});
+const body = file.status === 200 ? await file.text() : null;
+console.log(JSON.stringify({ status: found?.status, filename: found?.filename, http: file.status, body }));
+await engine.shutdownDownloads();`;
+
+    const restarted = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", checkScript],
+      {
+        env: {
+          ...process.env,
+          LUOPIAN_ROOT: root,
+          LUOPIAN_SINGLE_INSTANCE: "1",
+          LUOPIAN_FFMPEG: path.join(temp, "missing-ffmpeg"),
+        },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(restarted.stdout), {
+      status: "done",
+      filename: `片段 [${good}].mp4`,
+      http: 200,
+      body: "synthetic video",
+    });
+
+    const diskAfterRestart = JSON.parse(await readFile(secondManifest, "utf8"));
+    assert.equal(diskAfterRestart.view.status, "done");
+    assert.equal(diskAfterRestart.view.filename, `片段 [${good}].mp4`);
+    assert.equal(typeof diskAfterRestart.finishedAt, "number");
+  },
+);
+
+portable(
+  "temporary I/O error reading files on restart preserves finished video without deletion and recovers on retry",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-io-"));
+    const id = randomUUID();
+    const filesDir = path.join(directory, id, "files");
+    const filePath = path.join(filesDir, `片段 [${good}].mp4`);
+    await mkdir(filesDir, { recursive: true });
+    await writeFile(filePath, "synthetic video");
+    await saveManifest(directory, id, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      view: {
+        ...input(good),
+        output: "mp4",
+        id,
+        status: "running",
+        percent: 99,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: Date.now() - 1000,
+      },
+    });
+
+    const script = `import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+const realReaddir = fs.readdir;
+const realRm = fs.rm;
+const deleted = [];
+let blockReaddir = true;
+fs.readdir = async (target, ...rest) => {
+  if (blockReaddir && typeof target === "string" && target.endsWith("files")) {
+    throw Object.assign(new Error("Temporary I/O error"), { code: "EIO" });
+  }
+  return realReaddir(target, ...rest);
+};
+fs.rm = async (target, ...rest) => {
+  deleted.push(target);
+  return realRm(target, ...rest);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const initial = (await engine.listJobs()).find((item) => item.id === ${JSON.stringify(id)});
+assert.equal(initial?.status, "error");
+assert.deepEqual(deleted, []);
+blockReaddir = false;
+const file = await engine.openJobFile(${JSON.stringify(id)});
+const recovered = await engine.getJob(${JSON.stringify(id)});
+console.log(JSON.stringify({
+  http: file.status,
+  body: file.status === 200 ? await file.text() : null,
+  status: recovered?.status,
+  filename: recovered?.filename,
+  deletedFilesDir: deleted.some((item) => typeof item === "string" && item.includes("files")),
+}));
+await engine.shutdownDownloads();`;
+
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(stdout), {
+      http: 200,
+      body: "synthetic video",
+      status: "done",
+      filename: `片段 [${good}].mp4`,
+      deletedFilesDir: false,
+    });
+    const saved = JSON.parse(await readFile(path.join(directory, id, jobManifest), "utf8"));
+    assert.equal(saved.view.status, "done");
+  },
+);
+
+portable(
+  "unpostprocessed silent MP4 and mid-conversion MP3 in staging are never recovered as done",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-unpostprocessed-"));
+    const silentId = randomUUID();
+    const mp3Id = randomUUID();
+    await mkdir(path.join(directory, silentId, "files"), { recursive: true });
+    await mkdir(path.join(directory, silentId, "transfer"), { recursive: true });
+    await writeFile(
+      path.join(directory, silentId, "transfer", `片段 [${silentVideo}] [silent].mp4`),
+      "pre-remux video with audio",
+    );
+    await saveManifest(directory, silentId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      view: {
+        url: video(silentVideo),
+        quality: "best",
+        output: "mp4-silent",
+        id: silentId,
+        status: "running",
+        percent: 99,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: Date.now() - 2000,
+      },
+    });
+
+    await mkdir(path.join(directory, mp3Id, "files"), { recursive: true });
+    await mkdir(path.join(directory, mp3Id, "transfer"), { recursive: true });
+    await writeFile(
+      path.join(directory, mp3Id, "transfer", `片段 [${audioVideo}].mp3`),
+      "frame-truncated mp3",
+    );
+    await saveManifest(directory, mp3Id, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      view: {
+        url: video(audioVideo),
+        quality: "best",
+        output: "mp3",
+        id: mp3Id,
+        status: "running",
+        percent: 99,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: Date.now() - 1000,
+      },
+    });
+
+    const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = new Map((await engine.listJobs()).map((item) => [item.id, item]));
+console.log(JSON.stringify({
+  silentStatus: jobs.get(${JSON.stringify(silentId)})?.status,
+  silentHttp: (await engine.openJobFile(${JSON.stringify(silentId)})).status,
+  mp3Status: jobs.get(${JSON.stringify(mp3Id)})?.status,
+  mp3Http: (await engine.openJobFile(${JSON.stringify(mp3Id)})).status,
+}));
+await engine.shutdownDownloads();`;
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(stdout), {
+      silentStatus: "error",
+      silentHttp: 404,
+      mp3Status: "error",
+      mp3Http: 404,
+    });
+  },
+);
+
+portable(
+  "legacy unstaged running jobs with unproved readable files preserve them without auto-publishing or deleting",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-legacy-unproved-"));
+    const withFfmpegId = randomUUID();
+    const withoutFfmpegId = randomUUID();
+    for (const id of [withFfmpegId, withoutFfmpegId]) {
+      const filesDir = path.join(directory, id, "files");
+      await mkdir(filesDir, { recursive: true });
+      await writeFile(path.join(filesDir, `片段 [${good}].mp3`), "readable partial mp3");
+      await saveManifest(directory, id, {
+        schema: 1,
+        ownerPid: process.pid,
+        locale: "en",
+        finishedAt: null,
+        view: {
+          url: video(good),
+          quality: "best",
+          output: "mp3",
+          id,
+          status: "running",
+          percent: 99,
+          speed: null,
+          eta: null,
+          filename: null,
+          bytes: null,
+          error: null,
+          startedAt: Date.now() - 1000,
+        },
+      });
+    }
+
+    const inspect = async (id, extraEnv = {}) => {
+      const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const found = (await engine.listJobs()).find((item) => item.id === ${JSON.stringify(id)});
+const file = await engine.openJobFile(${JSON.stringify(id)});
+console.log(JSON.stringify({ status: found?.status, http: file.status }));
+await engine.shutdownDownloads();`;
+      const { stdout } = await exec(
+        process.execPath,
+        ["--experimental-strip-types", "--input-type=module", "-e", script],
+        {
+          env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1", ...extraEnv },
+          timeout: 15000,
+        },
+      );
+      return JSON.parse(stdout);
+    };
+
+    assert.deepEqual(await inspect(withFfmpegId), { status: "error", http: 404 });
+    assert.equal(
+      await readFile(path.join(directory, withFfmpegId, "files", `片段 [${good}].mp3`), "utf8"),
+      "readable partial mp3",
+    );
+
+    assert.deepEqual(
+      await inspect(withoutFfmpegId, { LUOPIAN_FFMPEG: path.join(temp, "missing-ffmpeg") }),
+      { status: "error", http: 404 },
+    );
+    assert.equal(
+      await readFile(path.join(directory, withoutFfmpegId, "files", `片段 [${good}].mp3`), "utf8"),
+      "readable partial mp3",
+    );
+  },
+);
+
+portable(
+  "resumed download with locked .f137.mp4 leftover and final manifest write failure still recovers as done on restart",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const started = await engine.startJob(input(lockedScratchResume));
+    const failed = await waitFor(started, (item) => item.status !== "running");
+    assert.equal(failed.status, "error");
+    assert.equal(failed.resumable, true);
+
+    const rmReal = fs.rm;
+    const renameReal = fs.rename;
+    const mockRm = t.mock.method(fs, "rm", async (target, ...rest) => {
+      if (typeof target === "string" && target.endsWith(".f137.mp4")) {
+        throw Object.assign(new Error("Resource busy"), { code: "EBUSY" });
+      }
+      return rmReal(target, ...rest);
+    });
+    let blockedManifest = null;
+    const mockRename = t.mock.method(fs, "rename", async (from, to) => {
+      if (typeof to === "string" && path.basename(to) === jobManifest) {
+        const saved = JSON.parse(await readFile(from, "utf8"));
+        if (saved?.view?.id === started.id && saved?.view?.status === "done") {
+          blockedManifest = to;
+          throw Object.assign(new Error("I/O error"), { code: "EIO" });
+        }
+      }
+      return renameReal(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockRm.mock.restore();
+      mockRename.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const retried = await engine.retryJob(started.id, "en");
+    const done = await waitFor(retried, (item) => item.status === "done");
+    assert.ok(blockedManifest, "expected done manifest write to fail");
+    assert.equal((await engine.openJobFile(done.id)).status, 200);
+    assert.equal(JSON.parse(await readFile(blockedManifest, "utf8")).view.status, "running");
+    // Simulate a locked .f137.mp4 also remaining alongside the finished file.
+    await writeFile(
+      path.join(root, done.id, "files", `片段 [${lockedScratchResume}].f137.mp4`),
+      "locked stream",
+    );
+
+    mockRm.mock.restore();
+    mockRename.mock.restore();
+    syncBuiltinESMExports();
+
+    const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const found = (await engine.listJobs()).find((item) => item.id === ${JSON.stringify(done.id)});
+const file = await engine.openJobFile(${JSON.stringify(done.id)});
+console.log(JSON.stringify({ status: found?.status, http: file.status, body: file.status === 200 ? await file.text() : null }));
+await engine.shutdownDownloads();`;
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: root, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(stdout), {
+      status: "done",
+      http: 200,
+      body: "synthetic video",
+    });
+    assert.equal(JSON.parse(await readFile(blockedManifest, "utf8")).view.status, "done");
+  },
+);
+
+portable(
+  "restart recovery keeps a playable video format stream (.f137.mp4) as a resumable fragment",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-f137-"));
+    const stagedId = randomUUID();
+    const legacyId = randomUUID();
+    const stagedScratch = path.join(directory, stagedId, "transfer", `片段 [${good}].f137.mp4`);
+    const legacyScratch = path.join(directory, legacyId, "files", `片段 [${good}].f137.mp4`);
+    await mkdir(path.dirname(stagedScratch), { recursive: true });
+    await mkdir(path.join(directory, stagedId, "files"), { recursive: true });
+    await mkdir(path.dirname(legacyScratch), { recursive: true });
+    // Content passes the mock FFmpeg check, so only scratch filtering keeps it resumable.
+    await writeFile(stagedScratch, "synthetic video");
+    await writeFile(legacyScratch, "synthetic video");
+    await saveManifest(directory, stagedId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      view: {
+        ...input(good),
+        output: "mp4",
+        id: stagedId,
+        status: "running",
+        percent: 88,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: Date.now() - 1000,
+      },
+    });
+    await saveManifest(directory, legacyId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      view: {
+        ...input(good),
+        output: "mp4",
+        id: legacyId,
+        status: "running",
+        percent: 88,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: Date.now() - 1000,
+      },
+    });
+
+    const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = new Map((await engine.listJobs()).map((item) => [item.id, item]));
+console.log(JSON.stringify({
+  staged: {
+    status: jobs.get(${JSON.stringify(stagedId)})?.status,
+    resumable: jobs.get(${JSON.stringify(stagedId)})?.resumable,
+    http: (await engine.openJobFile(${JSON.stringify(stagedId)})).status,
+  },
+  legacy: {
+    status: jobs.get(${JSON.stringify(legacyId)})?.status,
+    resumable: jobs.get(${JSON.stringify(legacyId)})?.resumable,
+    http: (await engine.openJobFile(${JSON.stringify(legacyId)})).status,
+  },
+}));
+await engine.shutdownDownloads();`;
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(stdout), {
+      staged: { status: "error", resumable: true, http: 404 },
+      legacy: { status: "error", resumable: true, http: 404 },
+    });
+    assert.equal(await readFile(stagedScratch, "utf8"), "synthetic video");
+    assert.equal(await readFile(legacyScratch, "utf8"), "synthetic video");
+  },
+);
+
+portable("restart recovery discards a cut-off final video that fails verification", async () => {
+  const directory = await mkdtemp(path.join(temp, "restore-cutoff-"));
+  const id = randomUUID();
+  const filesDir = path.join(directory, id, "files");
+  await mkdir(filesDir, { recursive: true });
+  await writeFile(path.join(filesDir, `片段 [${good}].mp4`), "cut-off video");
+  await saveManifest(directory, id, {
+    schema: 1,
+    ownerPid: process.pid,
+    locale: "en",
+    finishedAt: null,
+    view: {
+      ...input(good),
+      output: "mp4",
+      id,
+      status: "running",
+      percent: 95,
+      speed: null,
+      eta: null,
+      filename: null,
+      bytes: null,
+      error: null,
+      startedAt: Date.now() - 1000,
+    },
+  });
+
+  const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(id)});
+const response = await engine.openJobFile(${JSON.stringify(id)});
+console.log(JSON.stringify({ status: found?.status, resumable: found?.resumable, http: response.status }));
+await engine.shutdownDownloads();`;
+  const { stdout } = await exec(
+    process.execPath,
+    ["--experimental-strip-types", "--input-type=module", "-e", script],
+    {
+      env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+      timeout: 15000,
+    },
+  );
+  assert.deepEqual(JSON.parse(stdout), { status: "error", http: 404 });
+  await assert.rejects(access(filesDir), { code: "ENOENT" });
+});
+
+portable(
+  "restart recovery only restores direct files already published to the finished folder",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-direct-"));
+    const publishedId = randomUUID();
+    const unfinishedId = randomUUID();
+    const publishedUrl = "https://example.com/archive.zip";
+    const unfinishedUrl = "https://example.com/unfinished.bin";
+
+    await mkdir(path.join(directory, publishedId, "files"), { recursive: true });
+    await mkdir(path.join(directory, publishedId, "transfer"), { recursive: true });
+    await writeFile(path.join(directory, publishedId, "files", "archive.zip"), "complete archive");
+    await writeFile(path.join(directory, publishedId, "transfer", "transfer.part"), "leftover");
+    await saveManifest(directory, publishedId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      view: {
+        id: publishedId,
+        url: publishedUrl,
+        quality: "best",
+        file: "curl",
+        status: "running",
+        percent: 99,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: Date.now() - 2000,
+      },
+    });
+
+    await mkdir(path.join(directory, unfinishedId, "files"), { recursive: true });
+    await mkdir(path.join(directory, unfinishedId, "transfer"), { recursive: true });
+    await writeFile(path.join(directory, unfinishedId, "transfer", "transfer.part"), "partial");
+    await writeFile(
+      path.join(directory, unfinishedId, "transfer", "transfer.json"),
+      JSON.stringify({
+        url: unfinishedUrl,
+        backend: "curl",
+        bytes: 7,
+        meta: {
+          resource: "a".repeat(64),
+          validator: '"v1"',
+          filename: "unfinished.bin",
+          length: 100,
+        },
+      }),
+    );
+    await saveManifest(directory, unfinishedId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      view: {
+        id: unfinishedId,
+        url: unfinishedUrl,
+        quality: "best",
+        file: "curl",
+        status: "running",
+        percent: 7,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: Date.now() - 1000,
+      },
+    });
+
+    const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const byId = new Map(jobs.map((item) => [item.id, item]));
+const pubFile = await engine.openJobFile(${JSON.stringify(publishedId)});
+const unfinFile = await engine.openJobFile(${JSON.stringify(unfinishedId)});
+console.log(JSON.stringify({
+  published: {
+    status: byId.get(${JSON.stringify(publishedId)})?.status,
+    filename: byId.get(${JSON.stringify(publishedId)})?.filename,
+    http: pubFile.status,
+    body: pubFile.status === 200 ? await pubFile.text() : null,
+  },
+  unfinished: {
+    status: byId.get(${JSON.stringify(unfinishedId)})?.status,
+    resumable: byId.get(${JSON.stringify(unfinishedId)})?.resumable,
+    http: unfinFile.status,
+  },
+}));
+await engine.shutdownDownloads();`;
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(stdout), {
+      published: { status: "done", filename: "archive.zip", http: 200, body: "complete archive" },
+      unfinished: { status: "error", resumable: true, http: 404 },
+    });
+    const publishedManifest = JSON.parse(
+      await readFile(path.join(directory, publishedId, jobManifest), "utf8"),
+    );
+    assert.equal(publishedManifest.view.status, "done");
+    assert.equal(publishedManifest.view.filename, "archive.zip");
+    await assert.rejects(access(path.join(directory, publishedId, "transfer")), { code: "ENOENT" });
+    assert.equal(
+      await readFile(path.join(directory, unfinishedId, "transfer", "transfer.part"), "utf8"),
+      "partial",
+    );
+  },
+);
+
+portable(
+  "desktop rejects live, upcoming and post-live streams with specific messages",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    for (const [id, lang, expected] of [
+      [liveVideo, "zh", /正在进行的直播/],
+      [liveVideo, "en", /Live streams cannot be downloaded/i],
+      [upcomingVideo, "zh", /直播尚未开播/],
+      [upcomingVideo, "en", /not started yet/i],
+      [postLiveVideo, "zh", /回放处理中，请稍后重试/],
+      [postLiveVideo, "en", /replay is still processing/i],
+      [earlyUpcomingVideo, "zh", /直播尚未开播/],
+      [earlyUpcomingVideo, "en", /not started yet/i],
+      [earlyLiveVideo, "zh", /正在进行的直播/],
+      [earlyLiveVideo, "en", /Live streams cannot be downloaded/i],
+    ]) {
+      const started = await engine.startJob({ url: video(id), quality: "best", lang });
+      const failed = await waitFor(started, (item) => item.status !== "running");
+      assert.equal(failed.status, "error");
+      assert.equal(failed.resumable, undefined);
+      assert.match(failed.error, expected);
+      assert.equal((await engine.openJobFile(failed.id)).status, 404);
+    }
+  },
+);
+
+portable(
+  "desktop allows replays and videos without live fields, and keeps empty or Bilibili-filtered exits distinct from live errors",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    for (const id of [replayVideo, missingLiveVideo]) {
+      const started = await engine.startJob(input(id));
+      const completed = await waitFor(started, (item) => item.status !== "running");
+      assert.equal(completed.status, "done", completed.error);
+      assert.equal(await (await engine.openJobFile(completed.id)).text(), "synthetic video");
+    }
+    for (const url of [video(emptyExitVideo), biliPlaylist]) {
+      const started = await engine.startJob({ url, quality: "best", lang: "en" });
+      const failed = await waitFor(started, (item) => item.status !== "running");
+      assert.equal(failed.status, "error");
+      assert.match(failed.error, /complete file/);
+      assert.doesNotMatch(failed.error, /live|started yet|replay/i);
+    }
+  },
+);
+
+portable(
+  "publish EBUSY keeps the verified video, stays non-done until moved, and completes in-service and across restart",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const originalRename = fs.rename;
+    let targetId = "";
+    let failPublish = true;
+    let blockedAttempts = 0;
+    const mocked = t.mock.method(fs, "rename", async (from, to) => {
+      if (
+        failPublish &&
+        targetId &&
+        String(from).includes(targetId) &&
+        path.basename(path.dirname(String(to))) === "files"
+      ) {
+        blockedAttempts += 1;
+        throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const started = await engine.startJob(input(good));
+    targetId = started.id;
+    const failed = await waitFor(started, (item) => item.status === "error");
+    assert.ok(blockedAttempts >= 1);
+    assert.equal(failed.status, "error");
+    assert.equal(failed.resumable, undefined);
+    assert.equal((await engine.openJobFile(started.id)).status, 404);
+    const stagedName = `片段 [${good}].mp4`;
+    assert.equal(
+      await readFile(path.join(root, started.id, "transfer", stagedName), "utf8"),
+      "synthetic video",
+    );
+    const pendingManifest = JSON.parse(
+      await readFile(path.join(root, started.id, jobManifest), "utf8"),
+    );
+    assert.equal(pendingManifest.finishedAt, null);
+    assert.equal(pendingManifest.ready?.filename, stagedName);
+
+    failPublish = false;
+    const recoveredResponse = await engine.openJobFile(started.id);
+    assert.equal(recoveredResponse.status, 200);
+    assert.equal(await recoveredResponse.text(), "synthetic video");
+    const completed = await engine.getJob(started.id);
+    assert.equal(completed?.status, "done");
+    assert.equal(completed?.filename, stagedName);
+    await assert.rejects(access(path.join(root, started.id, "transfer")), { code: "ENOENT" });
+    const doneManifest = JSON.parse(
+      await readFile(path.join(root, started.id, jobManifest), "utf8"),
+    );
+    assert.equal(doneManifest.ready, undefined);
+    assert.equal(doneManifest.view.status, "done");
+
+    // Verify recovery across restart when publish was still blocked through shutdown.
+    const directory = await mkdtemp(path.join(temp, "restore-publish-busy-"));
+    const firstRun = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalRename = fs.rename;
+fs.rename = async (from, to) => {
+  if (path.basename(path.dirname(String(to))) === "files") {
+    throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+  }
+  return originalRename(from, to);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const started = await engine.startJob(${JSON.stringify(input(good))});
+let item = await engine.getJob(started.id);
+while (item && item.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  item = await engine.getJob(started.id);
+}
+const http = (await engine.openJobFile(started.id)).status;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: started.id, status: item?.status, http }));`;
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", firstRun],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const firstResult = JSON.parse(first.stdout);
+    assert.equal(firstResult.status, "error");
+    assert.equal(firstResult.http, 404);
+    assert.equal(
+      await readFile(path.join(directory, firstResult.id, "transfer", stagedName), "utf8"),
+      "synthetic video",
+    );
+
+    const secondRun = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(firstResult.id)});
+const res = await engine.openJobFile(${JSON.stringify(firstResult.id)});
+const body = res.status === 200 ? await res.text() : null;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ status: found?.status, http: res.status, body }));`;
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", secondRun],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(second.stdout), {
+      status: "done",
+      http: 200,
+      body: "synthetic video",
+    });
+    await assert.rejects(access(path.join(directory, firstResult.id, "transfer")), {
+      code: "ENOENT",
+    });
+  },
+);
+
+portable(
+  "legacy restart recovery preserves permission and opaque verification failures while discarding corrupt files",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-legacy-verdict-"));
+    const permId = randomUUID();
+    const opaqueId = randomUUID();
+    const corruptId = randomUUID();
+    const filename = `片段 [${good}].mp4`;
+    const seed = async (id, contents) => {
+      const filesDir = path.join(directory, id, "files");
+      await mkdir(filesDir, { recursive: true });
+      await writeFile(path.join(filesDir, filename), contents);
+      await saveManifest(directory, id, {
+        schema: 1,
+        ownerPid: process.pid,
+        locale: "en",
+        finishedAt: null,
+        view: {
+          ...input(good),
+          output: "mp4",
+          id,
+          status: "running",
+          percent: 95,
+          speed: null,
+          eta: null,
+          filename: null,
+          bytes: null,
+          error: null,
+          startedAt: Date.now() - 1000,
+        },
+      });
+    };
+    await seed(permId, "no-perm video");
+    await seed(opaqueId, "opaque- video");
+    await seed(corruptId, "cut-off video");
+
+    const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const byId = new Map(jobs.map((item) => [item.id, item]));
+const permHttp = (await engine.openJobFile(${JSON.stringify(permId)})).status;
+const opaqueHttp = (await engine.openJobFile(${JSON.stringify(opaqueId)})).status;
+const corruptHttp = (await engine.openJobFile(${JSON.stringify(corruptId)})).status;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  perm: { status: byId.get(${JSON.stringify(permId)})?.status, http: permHttp },
+  opaque: { status: byId.get(${JSON.stringify(opaqueId)})?.status, http: opaqueHttp },
+  corrupt: { status: byId.get(${JSON.stringify(corruptId)})?.status, http: corruptHttp },
+}));`;
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(stdout), {
+      perm: { status: "error", http: 404 },
+      opaque: { status: "error", http: 404 },
+      corrupt: { status: "error", http: 404 },
+    });
+    assert.equal(await readFile(path.join(directory, permId, "files", filename), "utf8"), "no-perm video");
+    assert.equal(
+      await readFile(path.join(directory, opaqueId, "files", filename), "utf8"),
+      "opaque- video",
+    );
+    await assert.rejects(access(path.join(directory, corruptId, "files")), { code: "ENOENT" });
+    assert.equal(
+      JSON.parse(await readFile(path.join(directory, permId, jobManifest), "utf8")).view.status,
+      "running",
+    );
+
+    // Once the permission issue clears on restart, legacy unverified protection keeps the file.
+    await writeFile(path.join(directory, permId, "files", filename), "synthetic video");
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.equal(JSON.parse(second.stdout).perm.status, "error");
+    assert.equal(
+      await readFile(path.join(directory, permId, "files", filename), "utf8"),
+      "synthetic video",
+    );
+  },
+);
+
+portable(
+  "shutdownDownloads overlaps atomic publish cleanly without deleting finished files",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "shutdown-publish-"));
+    const script = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalRename = fs.rename;
+let signalRename;
+const renameStarted = new Promise((resolve) => { signalRename = resolve; });
+fs.rename = async (from, to) => {
+  if (path.basename(path.dirname(String(to))) === "files") {
+    signalRename();
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return originalRename(from, to);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const started = await engine.startJob(${JSON.stringify(input(good))});
+await renameStarted;
+await engine.shutdownDownloads();
+const res = await engine.openJobFile(started.id);
+console.log(JSON.stringify({ id: started.id, http: res.status, body: res.status === 200 ? await res.text() : null }));`;
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const result = JSON.parse(first.stdout);
+    assert.equal(result.http, 200);
+    assert.equal(result.body, "synthetic video");
+
+    const verifyRestart = `const engine = await import(${JSON.stringify(engineUrl)});
+const job = await engine.getJob(${JSON.stringify(result.id)});
+const res = await engine.openJobFile(${JSON.stringify(result.id)});
+const body = res.status === 200 ? await res.text() : null;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ status: job?.status, http: res.status, body }));`;
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", verifyRestart],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(second.stdout), {
+      status: "done",
+      http: 200,
+      body: "synthetic video",
+    });
+  },
+);
+
+portable(
+  "transient EIO reading transfer and EBUSY migrating legacy .f137.mp4 preserve checkpoints and resume",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const originalReaddir = fs.readdir;
+    let targetId = "";
+    let injectedEio = false;
+    const mockedReaddir = t.mock.method(fs, "readdir", async (dir, options) => {
+      if (
+        !injectedEio &&
+        targetId &&
+        String(dir).includes(targetId) &&
+        path.basename(String(dir)) === "transfer"
+      ) {
+        injectedEio = true;
+        throw Object.assign(new Error("input/output error"), { code: "EIO" });
+      }
+      return originalReaddir(dir, options);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockedReaddir.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const started = await engine.startJob(input(lockedScratchResume));
+    targetId = started.id;
+    const failed = await waitFor(started, (item) => item.status === "error");
+    assert.equal(injectedEio, true);
+    assert.equal(failed.resumable, true);
+    const scratchName = `片段 [${lockedScratchResume}].f137.mp4`;
+    assert.equal(
+      await readFile(path.join(root, started.id, "transfer", scratchName), "utf8"),
+      "finished stream",
+    );
+    const retried = await engine.retryJob(started.id);
+    assert.equal(retried?.id, started.id);
+    const done = await waitFor(retried, (item) => item.status === "done");
+    assert.equal(await (await engine.openJobFile(done.id)).text(), "synthetic video");
+
+    // Even across a restart after persistent EIO on finishJob, retryJob recovers and resumes transfer/.
+    const eioDir = await mkdtemp(path.join(temp, "eio-restart-"));
+    const eioScript1 = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalReaddir = fs.readdir;
+let target = "";
+fs.readdir = async (dir, options) => {
+  if (target && String(dir).includes(target) && path.basename(String(dir)) === "transfer") {
+    throw Object.assign(new Error("input/output error"), { code: "EIO" });
+  }
+  return originalReaddir(dir, options);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const started = await engine.startJob(${JSON.stringify(input(lockedScratchResume))});
+target = started.id;
+let item = await engine.getJob(started.id);
+while (item && item.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  item = await engine.getJob(started.id);
+}
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: started.id, status: item?.status }));`;
+    const eioFirst = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", eioScript1],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: eioDir, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const eioId = JSON.parse(eioFirst.stdout).id;
+    assert.equal(
+      await readFile(path.join(eioDir, eioId, "transfer", scratchName), "utf8"),
+      "finished stream",
+    );
+    const eioScript2 = `const engine = await import(${JSON.stringify(engineUrl)});
+const resumed = await engine.retryJob(${JSON.stringify(eioId)});
+let item = await engine.getJob(resumed.id);
+while (item && (item.status === "queued" || item.status === "running")) {
+  await new Promise((r) => setTimeout(r, 25));
+  item = await engine.getJob(resumed.id);
+}
+const res = await engine.openJobFile(resumed.id);
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: resumed?.id, status: item?.status, http: res.status, body: res.status === 200 ? await res.text() : null }));`;
+    const eioSecond = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", eioScript2],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: eioDir, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(eioSecond.stdout), {
+      id: eioId,
+      status: "done",
+      http: 200,
+      body: "synthetic video",
+    });
+
+    // Legacy .f137.mp4 migration failure (EBUSY) aborts prepareFiles cleanly without rm().
+    const legacyDir = await mkdtemp(path.join(temp, "legacy-migrate-busy-"));
+    const legacyId = randomUUID();
+    await mkdir(path.join(legacyDir, legacyId, "files"), { recursive: true });
+    await writeFile(path.join(legacyDir, legacyId, "files", scratchName), "finished stream");
+    await saveManifest(legacyDir, legacyId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: Date.now() - 1000,
+      view: {
+        ...input(lockedScratchResume),
+        output: "mp4",
+        id: legacyId,
+        status: "error",
+        percent: 90,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        resumable: true,
+        error: "Interrupted",
+        startedAt: Date.now() - 2000,
+      },
+    });
+    const migrateScript = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalRename = fs.rename;
+let failMigrate = true;
+fs.rename = async (from, to) => {
+  if (
+    failMigrate &&
+    path.basename(path.dirname(String(from))) === "files" &&
+    path.basename(path.dirname(String(to))) === "transfer"
+  ) {
+    throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+  }
+  return originalRename(from, to);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const firstTry = await engine.retryJob(${JSON.stringify(legacyId)});
+let firstDone = await engine.getJob(firstTry.id);
+while (firstDone && (firstDone.status === "queued" || firstDone.status === "running")) {
+  await new Promise((r) => setTimeout(r, 25));
+  firstDone = await engine.getJob(firstTry.id);
+}
+const keptDuringBusy = await fs.readFile(${JSON.stringify(path.join(legacyDir, legacyId, "files", scratchName))}, "utf8");
+failMigrate = false;
+const secondTry = await engine.retryJob(${JSON.stringify(legacyId)});
+let secondDone = await engine.getJob(secondTry.id);
+while (secondDone && (secondDone.status === "queued" || secondDone.status === "running")) {
+  await new Promise((r) => setTimeout(r, 25));
+  secondDone = await engine.getJob(secondTry.id);
+}
+const res = await engine.openJobFile(${JSON.stringify(legacyId)});
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  firstStatus: firstDone?.status,
+  firstResumable: firstDone?.resumable,
+  keptDuringBusy,
+  secondStatus: secondDone?.status,
+  http: res.status,
+  body: res.status === 200 ? await res.text() : null,
+}));`;
+    const migrate = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", migrateScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: legacyDir, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(migrate.stdout), {
+      firstStatus: "error",
+      firstResumable: true,
+      keptDuringBusy: "finished stream",
+      secondStatus: "done",
+      http: 200,
+      body: "synthetic video",
+    });
+  },
+);
+
+portable(
+  "polling listJobs during a delayed pending-manifest write does not drop the finished file",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const originalRename = fs.rename;
+    let targetId = "";
+    let failMove = true;
+    let delayedPendingWrite = false;
+    let signalManifestStarted;
+    let releaseManifestWrite;
+    const manifestStarted = new Promise((resolve) => {
+      signalManifestStarted = resolve;
+    });
+    const manifestGate = new Promise((resolve) => {
+      releaseManifestWrite = resolve;
+    });
+    const mocked = t.mock.method(fs, "rename", async (from, to) => {
+      const fromStr = String(from);
+      const toStr = String(to);
+      if (
+        failMove &&
+        targetId &&
+        fromStr.includes(targetId) &&
+        path.basename(path.dirname(toStr)) === "files"
+      ) {
+        failMove = false;
+        throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+      }
+      if (!delayedPendingWrite && targetId && toStr.includes(targetId) && path.basename(toStr) === jobManifest) {
+        const saved = JSON.parse(await readFile(fromStr, "utf8").catch(() => "null"));
+        if (saved?.ready && saved?.view?.id === targetId) {
+          delayedPendingWrite = true;
+          signalManifestStarted();
+          await manifestGate;
+        }
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      releaseManifestWrite?.();
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const started = await engine.startJob(input(good));
+    targetId = started.id;
+    await manifestStarted;
+
+    // Poll listJobs while finishJob is suspended in writing the pending manifest.
+    const pollPromise = engine.listJobs();
+    await sleep(40);
+    releaseManifestWrite();
+
+    const jobs = await pollPromise;
+    assert.equal(jobs.find((item) => item.id === started.id)?.status, "done");
+
+    const firstSave = await engine.openJobFile(started.id);
+    assert.equal(firstSave.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(await firstSave.text())
+        .digest("hex"),
+      expectedHash,
+    );
+
+    const settledView = await engine.getJob(started.id);
+    assert.equal(settledView?.status, "done");
+    const secondSave = await engine.openJobFile(started.id);
+    assert.equal(secondSave.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(await secondSave.text())
+        .digest("hex"),
+      expectedHash,
+    );
+    await assert.rejects(access(path.join(root, started.id, "transfer")), { code: "ENOENT" });
+    const manifestData = JSON.parse(await readFile(path.join(root, started.id, jobManifest), "utf8"));
+    assert.equal(manifestData.view.status, "done");
+    assert.equal(manifestData.ready, undefined);
+  },
+);
+
+portable(
+  "EIO reading transfer directory after FFmpeg verification preserves output and publishes on retry",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const originalReaddir = fs.readdir;
+    let targetId = "";
+    let failInspectReaddir = true;
+    let injectedEio = 0;
+    const mocked = t.mock.method(fs, "readdir", async (dir, options) => {
+      if (
+        failInspectReaddir &&
+        targetId &&
+        path.resolve(String(dir)) === path.join(root, targetId, "transfer")
+      ) {
+        injectedEio += 1;
+        throw Object.assign(new Error("input/output error"), { code: "EIO" });
+      }
+      return originalReaddir(dir, options);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const started = await engine.startJob(input(good));
+    targetId = started.id;
+    const failed = await waitFor(started, (item) => item.status === "error");
+    assert.ok(injectedEio >= 1);
+    assert.doesNotMatch(failed.error, /complete file/i);
+    assert.equal((await engine.openJobFile(started.id)).status, 404);
+    const stagedName = `片段 [${good}].mp4`;
+    assert.equal(
+      await readFile(path.join(root, started.id, "transfer", stagedName), "utf8"),
+      "synthetic video",
+    );
+
+    failInspectReaddir = false;
+    const response = await engine.openJobFile(started.id);
+    assert.equal(response.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(await response.text())
+        .digest("hex"),
+      expectedHash,
+    );
+    const done = await engine.getJob(started.id);
+    assert.equal(done?.status, "done");
+    assert.equal(done?.filename, stagedName);
+    await assert.rejects(access(path.join(root, started.id, "transfer")), { code: "ENOENT" });
+  },
+);
+
+portable(
+  "simultaneous publish and manifest EACCES preserves candidate across restart after permissions are restored",
+  async (t) => {
+    const directory = await mkdtemp(path.join(temp, "restore-eacces-both-"));
+    const usePosixChmod = !windows && process.getuid?.() !== 0;
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    let lockedJobDir = "";
+    let lockedFilesDir = "";
+    t.after(async () => {
+      if (usePosixChmod) {
+        if (lockedFilesDir) await chmod(lockedFilesDir, 0o700).catch(() => undefined);
+        if (lockedJobDir) await chmod(lockedJobDir, 0o700).catch(() => undefined);
+      }
+    });
+
+    const firstScript = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const usePosixChmod = ${JSON.stringify(usePosixChmod)};
+const originalMkdir = fs.mkdir;
+const originalChmod = fs.chmod;
+const originalRename = fs.rename;
+const originalWriteFile = fs.writeFile;
+let targetId = "";
+let locked = false;
+fs.mkdir = async (dir, options) => {
+  const result = await originalMkdir(dir, options);
+  if (!locked && targetId && path.resolve(String(dir)) === path.join(${JSON.stringify(directory)}, targetId, "files")) {
+    locked = true;
+    if (usePosixChmod) {
+      await originalChmod(dir, 0o500);
+      await originalChmod(path.dirname(dir), 0o500);
+    }
+  }
+  return result;
+};
+if (!usePosixChmod) {
+  fs.rename = async (from, to) => {
+    if (locked && targetId && path.basename(path.dirname(String(to))) === "files") {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }
+    return originalRename(from, to);
+  };
+  fs.writeFile = async (file, data, options) => {
+    if (locked && targetId && String(file).includes(targetId) && path.basename(String(file)).startsWith(".luopian-job.json")) {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }
+    return originalWriteFile(file, data, options);
+  };
+}
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const started = await engine.startJob(${JSON.stringify(input(good))});
+targetId = started.id;
+let view = await engine.getJob(started.id);
+while (view && view.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  view = await engine.getJob(started.id);
+}
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: started.id, status: view?.status }));`;
+
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", firstScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const { id } = JSON.parse(first.stdout);
+    lockedJobDir = path.join(directory, id);
+    lockedFilesDir = path.join(lockedJobDir, "files");
+    const stagedFile = path.join(lockedJobDir, "transfer", `片段 [${good}].mp4`);
+
+    assert.equal(await readFile(stagedFile, "utf8"), "synthetic video");
+    assert.equal(JSON.parse(await readFile(path.join(lockedJobDir, jobManifest), "utf8")).view.status, "running");
+
+    if (usePosixChmod) {
+      await chmod(lockedFilesDir, 0o700);
+      await chmod(lockedJobDir, 0o700);
+    }
+
+    const secondScript = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(id)});
+const saveRes = await engine.openJobFile(${JSON.stringify(id)});
+const retried = await engine.retryJob(${JSON.stringify(id)});
+let retryDone = await engine.getJob(retried.id);
+while (retryDone && (retryDone.status === "queued" || retryDone.status === "running")) {
+  await new Promise((r) => setTimeout(r, 25));
+  retryDone = await engine.getJob(retried.id);
+}
+const retriedRes = await engine.openJobFile(retried.id);
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  recoveredStatus: found?.status,
+  recoveredResumable: found?.resumable,
+  recoveredHttp: saveRes.status,
+  retriedIdDiffers: retried.id !== ${JSON.stringify(id)},
+  retriedStatus: retryDone?.status,
+  retriedHttp: retriedRes.status,
+}));`;
+
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", secondScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(second.stdout), {
+      recoveredStatus: "error",
+      recoveredHttp: 404,
+      retriedIdDiffers: true,
+      retriedStatus: "done",
+      retriedHttp: 200,
+    });
+    assert.equal(
+      createHash("sha256")
+        .update(await readFile(stagedFile))
+        .digest("hex"),
+      expectedHash,
+    );
+    assert.equal(
+      JSON.parse(await readFile(path.join(lockedJobDir, jobManifest), "utf8")).unverified,
+      true,
+    );
+  },
+);
+
+portable(
+  "ready restart recovery preserves published MP4 and cleans leftover .f137.mp4 instead of deleting",
+  async () => {
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const directory = await mkdtemp(path.join(temp, "restore-ready-leftover-"));
+    const stagedName = `片段 [${good}].mp4`;
+    const scratchName = `片段 [${good}].f137.mp4`;
+
+    // Flow A: live EIO during inspectOutput records ready.bytes; even with leftover .f137.mp4 after rename, restart finishes done.
+    const firstScript = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalReaddir = fs.readdir;
+let targetId = "";
+fs.readdir = async (dir, options) => {
+  if (targetId && path.resolve(String(dir)) === path.join(${JSON.stringify(directory)}, targetId, "transfer")) {
+    throw Object.assign(new Error("input/output error"), { code: "EIO" });
+  }
+  return originalReaddir(dir, options);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const started = await engine.startJob(${JSON.stringify(input(good))});
+targetId = started.id;
+let view = await engine.getJob(started.id);
+while (view && view.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  view = await engine.getJob(started.id);
+}
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: started.id, status: view?.status }));`;
+
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", firstScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const { id: flowAId } = JSON.parse(first.stdout);
+    const flowAManifest = JSON.parse(await readFile(path.join(directory, flowAId, jobManifest), "utf8"));
+    assert.equal(flowAManifest.ready?.filename, stagedName);
+    assert.equal(flowAManifest.ready?.bytes, 15);
+
+    // Move verified output into files/ while leaving a resumable .f137.mp4 in transfer/ before final manifest commit.
+    await mkdir(path.join(directory, flowAId, "files"), { recursive: true });
+    await rename(
+      path.join(directory, flowAId, "transfer", stagedName),
+      path.join(directory, flowAId, "files", stagedName),
+    );
+    await writeFile(path.join(directory, flowAId, "transfer", scratchName), "resumable stream");
+
+    // Flow B: pending manifest without ready.bytes + leftover .f137.mp4 + valid files/ preserves files/ as unverified.
+    const flowBId = randomUUID();
+    await mkdir(path.join(directory, flowBId, "files"), { recursive: true });
+    await mkdir(path.join(directory, flowBId, "transfer"), { recursive: true });
+    await writeFile(path.join(directory, flowBId, "files", stagedName), "synthetic video");
+    await writeFile(path.join(directory, flowBId, "transfer", scratchName), "resumable stream");
+    await saveManifest(directory, flowBId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      ready: { filename: stagedName },
+      view: {
+        ...input(good),
+        output: "mp4",
+        id: flowBId,
+        status: "error",
+        percent: null,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: "Storage error",
+        startedAt: Date.now() - 1000,
+      },
+    });
+
+    const restartScript = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const byId = new Map(jobs.map((item) => [item.id, item]));
+const resA = await engine.openJobFile(${JSON.stringify(flowAId)});
+const resB = await engine.openJobFile(${JSON.stringify(flowBId)});
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  a: { status: byId.get(${JSON.stringify(flowAId)})?.status, http: resA.status, body: resA.status === 200 ? await resA.text() : null },
+  b: { status: byId.get(${JSON.stringify(flowBId)})?.status, http: resB.status },
+}));`;
+
+    const restarted = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", restartScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(restarted.stdout), {
+      a: { status: "done", http: 200, body: "synthetic video" },
+      b: { status: "error", http: 404 },
+    });
+    await assert.rejects(access(path.join(directory, flowAId, "transfer")), { code: "ENOENT" });
+    assert.equal(
+      createHash("sha256")
+        .update(await readFile(path.join(directory, flowAId, "files", stagedName)))
+        .digest("hex"),
+      expectedHash,
+    );
+    assert.equal(
+      createHash("sha256")
+        .update(await readFile(path.join(directory, flowBId, "files", stagedName)))
+        .digest("hex"),
+      expectedHash,
+    );
+    assert.equal(
+      JSON.parse(await readFile(path.join(directory, flowBId, jobManifest), "utf8")).unverified,
+      true,
+    );
+  },
+);
+
+portable(
+  "pending publish never completes a truncated staged file even when ready.bytes is absent",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const originalReaddir = fs.readdir;
+    let targetId = "";
+    let failInspectReaddir = true;
+    const mocked = t.mock.method(fs, "readdir", async (dir, options) => {
+      if (
+        failInspectReaddir &&
+        targetId &&
+        path.resolve(String(dir)) === path.join(root, targetId, "transfer")
+      ) {
+        throw Object.assign(new Error("input/output error"), { code: "EIO" });
+      }
+      return originalReaddir(dir, options);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // Case A: trusted bytes saved at verifyOutput; truncating staged file to 3 bytes rejects completion.
+    const started = await engine.startJob(input(good));
+    targetId = started.id;
+    await waitFor(started, (item) => item.status === "error");
+    const stagedName = `片段 [${good}].mp4`;
+    const stagedPath = path.join(root, started.id, "transfer", stagedName);
+    const pendingManifest = JSON.parse(await readFile(path.join(root, started.id, jobManifest), "utf8"));
+    assert.equal(pendingManifest.ready?.bytes, 15);
+    await truncate(stagedPath, 3);
+    failInspectReaddir = false;
+
+    assert.equal((await engine.openJobFile(started.id)).status, 404);
+    const rejectedView = await engine.getJob(started.id);
+    assert.equal(rejectedView?.status, "error");
+    assert.match(rejectedView?.error ?? "", /complete file/);
+
+    // Case B: ready manifest lacking bytes never auto-publishes a corrupt MP4 or unproved MP3 as done.
+    const directory = await mkdtemp(path.join(temp, "restore-ready-truncated-"));
+    const corruptId = randomUUID();
+    const mp3Id = randomUUID();
+    const mp3Name = `片段 [${audioVideo}].mp3`;
+
+    await mkdir(path.join(directory, corruptId, "files"), { recursive: true });
+    await mkdir(path.join(directory, corruptId, "transfer"), { recursive: true });
+    await writeFile(path.join(directory, corruptId, "transfer", stagedName), "cut-off truncated");
+    await saveManifest(directory, corruptId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      ready: { filename: stagedName },
+      view: {
+        ...input(good),
+        output: "mp4",
+        id: corruptId,
+        status: "error",
+        percent: null,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: "Storage error",
+        startedAt: Date.now() - 2000,
+      },
+    });
+
+    await mkdir(path.join(directory, mp3Id, "files"), { recursive: true });
+    await mkdir(path.join(directory, mp3Id, "transfer"), { recursive: true });
+    await writeFile(path.join(directory, mp3Id, "transfer", mp3Name), "frame-truncated mp3");
+    await saveManifest(directory, mp3Id, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      ready: { filename: mp3Name },
+      view: {
+        url: video(audioVideo),
+        quality: "best",
+        output: "mp3",
+        id: mp3Id,
+        status: "error",
+        percent: null,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: "Storage error",
+        startedAt: Date.now() - 1000,
+      },
+    });
+
+    const script = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = new Map((await engine.listJobs()).map((item) => [item.id, item]));
+const corruptHttp = (await engine.openJobFile(${JSON.stringify(corruptId)})).status;
+const mp3Http = (await engine.openJobFile(${JSON.stringify(mp3Id)})).status;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  corruptStatus: jobs.get(${JSON.stringify(corruptId)})?.status,
+  corruptHttp,
+  mp3Status: jobs.get(${JSON.stringify(mp3Id)})?.status,
+  mp3Http,
+}));`;
+
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(stdout), {
+      corruptStatus: "error",
+      corruptHttp: 404,
+      mp3Status: "error",
+      mp3Http: 404,
+    });
+    await assert.rejects(access(path.join(directory, corruptId, "transfer")), { code: "ENOENT" });
+    assert.equal(
+      await readFile(path.join(directory, mp3Id, "transfer", mp3Name), "utf8"),
+      "frame-truncated mp3",
+    );
+    assert.equal(
+      JSON.parse(await readFile(path.join(directory, mp3Id, jobManifest), "utf8")).unverified,
+      true,
+    );
+  },
+);
+
+portable(
+  "first FFmpeg verification hitting temporary Permission denied preserves output and publishes after permissions are restored",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const usePosixChmod = !windows && process.getuid?.() !== 0;
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const stagedName = `片段 [${good}].mp4`;
+    const originalLstat = fs.lstat;
+    const originalChmod = fs.chmod;
+    const originalWriteFile = fs.writeFile;
+    let targetId = "";
+    let lockedOnce = false;
+    let lockedPath = "";
+    t.after(async () => {
+      if (usePosixChmod && lockedPath) await chmod(lockedPath, 0o600).catch(() => undefined);
+    });
+
+    const mockedLstat = t.mock.method(fs, "lstat", async (target, ...rest) => {
+      const stats = await originalLstat(target, ...rest);
+      if (
+        !lockedOnce &&
+        targetId &&
+        path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName) &&
+        stats.isFile() &&
+        stats.size > 0
+      ) {
+        lockedOnce = true;
+        lockedPath = String(target);
+        if (usePosixChmod) await originalChmod(lockedPath, 0o000);
+        else await originalWriteFile(lockedPath, "no-perm video");
+      }
+      return stats;
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockedLstat.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // Subcase A: in-service recovery once read permission is restored.
+    const started = await engine.startJob(input(good));
+    targetId = started.id;
+    const failed = await waitFor(started, (item) => item.status === "error");
+    assert.equal(lockedOnce, true);
+    assert.doesNotMatch(failed.error, /complete file/i);
+    assert.equal((await engine.openJobFile(started.id)).status, 404);
+    const pendingManifest = JSON.parse(
+      await readFile(path.join(root, started.id, jobManifest), "utf8"),
+    );
+    assert.equal(pendingManifest.finishedAt, null);
+    assert.deepEqual(pendingManifest.ready, { filename: stagedName, bytes: 15, verify: true });
+
+    if (usePosixChmod) await chmod(lockedPath, 0o600);
+    else await writeFile(lockedPath, "synthetic video");
+
+    const response = await engine.openJobFile(started.id);
+    assert.equal(response.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(await response.text())
+        .digest("hex"),
+      expectedHash,
+    );
+    const done = await engine.getJob(started.id);
+    assert.equal(done?.status, "done");
+    assert.equal(done?.filename, stagedName);
+    await assert.rejects(access(path.join(root, started.id, "transfer")), { code: "ENOENT" });
+
+    // Subcase B: across restart when shutdown happens before permissions are restored.
+    mockedLstat.mock.restore();
+    syncBuiltinESMExports();
+    const directory = await mkdtemp(path.join(temp, "restore-verify-eacces-"));
+    let restartFile = "";
+    t.after(async () => {
+      if (usePosixChmod && restartFile) await chmod(restartFile, 0o600).catch(() => undefined);
+    });
+
+    const firstScript = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const usePosixChmod = ${JSON.stringify(usePosixChmod)};
+const originalLstat = fs.lstat;
+const originalChmod = fs.chmod;
+const originalWriteFile = fs.writeFile;
+let targetId = "";
+let lockedOnce = false;
+fs.lstat = async (target, ...rest) => {
+  const stats = await originalLstat(target, ...rest);
+  if (
+    !lockedOnce &&
+    targetId &&
+    path.resolve(String(target)) === path.join(${JSON.stringify(directory)}, targetId, "transfer", ${JSON.stringify(stagedName)}) &&
+    stats.isFile() &&
+    stats.size > 0
+  ) {
+    lockedOnce = true;
+    if (usePosixChmod) await originalChmod(target, 0o000);
+    else await originalWriteFile(target, "no-perm video");
+  }
+  return stats;
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const started = await engine.startJob(${JSON.stringify(input(good))});
+targetId = started.id;
+let view = await engine.getJob(started.id);
+while (view && view.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  view = await engine.getJob(started.id);
+}
+const http = (await engine.openJobFile(started.id)).status;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: started.id, status: view?.status, http, lockedOnce }));`;
+
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", firstScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const firstResult = JSON.parse(first.stdout);
+    assert.equal(firstResult.lockedOnce, true);
+    assert.equal(firstResult.status, "error");
+    assert.equal(firstResult.http, 404);
+    restartFile = path.join(directory, firstResult.id, "transfer", stagedName);
+    const persisted = JSON.parse(
+      await readFile(path.join(directory, firstResult.id, jobManifest), "utf8"),
+    );
+    assert.deepEqual(persisted.ready, { filename: stagedName, bytes: 15, verify: true });
+
+    if (usePosixChmod) await chmod(restartFile, 0o600);
+    else await writeFile(restartFile, "synthetic video");
+
+    const secondScript = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(firstResult.id)});
+const res = await engine.openJobFile(${JSON.stringify(firstResult.id)});
+const body = res.status === 200 ? await res.text() : null;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ status: found?.status, http: res.status, body }));`;
+
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", secondScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(second.stdout), {
+      status: "done",
+      http: 200,
+      body: "synthetic video",
+    });
+    await assert.rejects(access(path.join(directory, firstResult.id, "transfer")), {
+      code: "ENOENT",
+    });
+  },
+);
+
+portable(
+  "pre-verify lstat EIO followed by truncation never publishes the truncated file as done, while intact files still recover",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const stagedName = `片段 [${good}].mp4`;
+    const originalLstat = fs.lstat;
+    const originalOpen = fs.open;
+    const originalRename = fs.rename;
+    const originalWriteFile = fs.writeFile;
+
+    let failLstatCalls = new Set();
+    let failOpenCalls = new Set();
+    let lstatCalls = 0;
+    let openCalls = 0;
+    let overwriteOnPendingCommit = null;
+    let observedPendingManifest = null;
+    let targetId = "";
+
+    const mockedLstat = t.mock.method(fs, "lstat", async (target, ...rest) => {
+      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName)) {
+        lstatCalls += 1;
+        if (failLstatCalls.has(lstatCalls)) {
+          throw Object.assign(new Error("input/output error"), { code: "EIO" });
+        }
+      }
+      return originalLstat(target, ...rest);
+    });
+    const mockedOpen = t.mock.method(fs, "open", async (target, ...rest) => {
+      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName)) {
+        openCalls += 1;
+        if (failOpenCalls.has(openCalls)) {
+          throw Object.assign(new Error("input/output error"), { code: "EIO" });
+        }
+      }
+      return originalOpen(target, ...rest);
+    });
+    const mockedRename = t.mock.method(fs, "rename", async (from, to) => {
+      if (targetId && String(to).includes(targetId) && path.basename(String(to)) === jobManifest) {
+        const saved = JSON.parse(await readFile(String(from), "utf8").catch(() => "null"));
+        if (saved?.ready?.verify === true && saved?.view?.id === targetId) {
+          observedPendingManifest = saved;
+          if (overwriteOnPendingCommit !== null) {
+            await originalWriteFile(
+              path.join(root, targetId, "transfer", stagedName),
+              overwriteOnPendingCommit,
+            );
+          }
+        }
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockedLstat.mock.restore();
+      mockedOpen.mock.restore();
+      mockedRename.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const resetCase = (lstatSet, openSet, overwrite = null) => {
+      failLstatCalls = new Set(lstatSet);
+      failOpenCalls = new Set(openSet);
+      lstatCalls = 0;
+      openCalls = 0;
+      overwriteOnPendingCommit = overwrite;
+      observedPendingManifest = null;
+      targetId = "";
+    };
+
+    // Subcase A: pre-verify lstat #1 throws EIO alone; open + handle.stat() recovers byte size and publishes as done.
+    resetCase([1], []);
+    const handleRecovered = await engine.startJob(input(good));
+    targetId = handleRecovered.id;
+    const doneHandle = await waitFor(handleRecovered, (item) => item.status === "done");
+    assert.equal(observedPendingManifest, null);
+    assert.equal(doneHandle.filename, stagedName);
+    const handleRes = await engine.openJobFile(handleRecovered.id);
+    assert.equal(handleRes.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(await handleRes.text())
+        .digest("hex"),
+      expectedHash,
+    );
+
+    // Subcase B: pre-verify lstat #1 + post-verify lstat #2 throw EIO while open captures beforeSize = 15.
+    resetCase([1, 2], [], "synthet");
+    const truncatedHybrid = await engine.startJob(input(good));
+    targetId = truncatedHybrid.id;
+    const failedHybrid = await waitFor(
+      truncatedHybrid,
+      (item) => item.status === "error" && /complete file/.test(item.error ?? ""),
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, bytes: 15, verify: true });
+    assert.equal(failedHybrid.status, "error");
+    assert.equal((await engine.openJobFile(truncatedHybrid.id)).status, 404);
+
+    resetCase([1, 2], []);
+    const intactHybrid = await engine.startJob(input(good));
+    targetId = intactHybrid.id;
+    const doneHybrid = await waitFor(intactHybrid, (item) => item.status === "done");
+    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, bytes: 15, verify: true });
+    assert.equal(doneHybrid.filename, stagedName);
+    const hybridRes = await engine.openJobFile(intactHybrid.id);
+    assert.equal(hybridRes.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(await hybridRes.text())
+        .digest("hex"),
+      expectedHash,
+    );
+
+    // Subcase C1: both lstat #1 and open #1 fail EIO (size unknown), then overwritten with corrupt data -> failClean.
+    resetCase([1], [1], "cut-off");
+    const corruptUnknown = await engine.startJob(input(good));
+    targetId = corruptUnknown.id;
+    const failedCorruptUnknown = await waitFor(
+      corruptUnknown,
+      (item) => item.status === "error" && /complete file/.test(item.error ?? ""),
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, verify: true });
+    assert.equal(observedPendingManifest?.ready?.bytes, undefined);
+    assert.equal(failedCorruptUnknown.status, "error");
+    assert.equal((await engine.openJobFile(corruptUnknown.id)).status, 404);
+
+    // Subcase C2: both lstat #1 and open #1 fail EIO, then truncated to playable bytes -> unverified error, 404, preserved.
+    resetCase([1], [1], "synthet");
+    const playableUnknown = await engine.startJob(input(good));
+    targetId = playableUnknown.id;
+    const unverifiedPlayable = await waitFor(
+      playableUnknown,
+      (item) => item.status === "error" && /interrupted/.test(item.error ?? ""),
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, verify: true });
+    assert.equal(unverifiedPlayable.status, "error");
+    assert.equal((await engine.openJobFile(playableUnknown.id)).status, 404);
+    const playableManifest = JSON.parse(
+      await readFile(path.join(root, playableUnknown.id, jobManifest), "utf8"),
+    );
+    assert.equal(playableManifest.unverified, true);
+    assert.equal(playableManifest.ready, undefined);
+    assert.equal(await readFile(path.join(root, playableUnknown.id, "transfer", stagedName), "utf8"), "synthet");
+
+    // Subcase C3: both lstat #1 and open #1 fail EIO, file stays intact -> unverified error, 404, intact file preserved.
+    resetCase([1], [1]);
+    const intactUnknown = await engine.startJob(input(good));
+    targetId = intactUnknown.id;
+    const unverifiedIntact = await waitFor(
+      intactUnknown,
+      (item) => item.status === "error" && /interrupted/.test(item.error ?? ""),
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, verify: true });
+    assert.equal(unverifiedIntact.status, "error");
+    assert.equal((await engine.openJobFile(intactUnknown.id)).status, 404);
+    const intactManifest = JSON.parse(
+      await readFile(path.join(root, intactUnknown.id, jobManifest), "utf8"),
+    );
+    assert.equal(intactManifest.unverified, true);
+    assert.equal(intactManifest.ready, undefined);
+    assert.equal(
+      await readFile(path.join(root, intactUnknown.id, "transfer", stagedName), "utf8"),
+      "synthetic video",
+    );
+
+    // Subcase D: post-verify (after) lstat #2 throws EIO, then file is truncated -> must fail, never done.
+    resetCase([2], [], "cut-off");
+    const truncatedPost = await engine.startJob(input(good));
+    targetId = truncatedPost.id;
+    const failedPost = await waitFor(
+      truncatedPost,
+      (item) => item.status === "error" && /complete file/.test(item.error ?? ""),
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, bytes: 15, verify: true });
+    assert.equal(failedPost.status, "error");
+    assert.equal((await engine.openJobFile(truncatedPost.id)).status, 404);
+  },
+);
+
+portable(
+  "re-verified output whose final manifest write hits EACCES stays savable in-service and across restart, and legacy ready.verify without bytes preserves files/",
+  async (t) => {
+    const directory = await mkdtemp(path.join(temp, "reverify-eacces-restart-"));
+    const usePosixChmod = !windows && process.getuid?.() !== 0;
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const stagedName = `片段 [${good}].mp4`;
+    let lockedJobDir = "";
+    let lockedStagedFile = "";
+    t.after(async () => {
+      if (usePosixChmod) {
+        if (lockedStagedFile) await chmod(lockedStagedFile, 0o600).catch(() => undefined);
+        if (lockedJobDir) await chmod(lockedJobDir, 0o700).catch(() => undefined);
+      }
+    });
+
+    // Subcase A: re-verification succeeds and publishes to files/, then final manifest persist hits EACCES.
+    const firstScript = `import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const usePosixChmod = ${JSON.stringify(usePosixChmod)};
+const rootDir = ${JSON.stringify(directory)};
+const stagedName = ${JSON.stringify(stagedName)};
+const originalLstat = fs.lstat;
+const originalChmod = fs.chmod;
+const originalMkdir = fs.mkdir;
+const originalWriteFile = fs.writeFile;
+const originalReadFile = fs.readFile;
+let targetId = "";
+let lockedOnce = false;
+let lockedPath = "";
+let lockManifestWrites = false;
+fs.lstat = async (target, ...rest) => {
+  const stats = await originalLstat(target, ...rest);
+  if (
+    !lockedOnce &&
+    targetId &&
+    path.resolve(String(target)) === path.join(rootDir, targetId, "transfer", stagedName) &&
+    stats.isFile() &&
+    stats.size > 0
+  ) {
+    lockedOnce = true;
+    lockedPath = String(target);
+    if (usePosixChmod) await originalChmod(lockedPath, 0o000);
+    else await originalWriteFile(lockedPath, "no-perm video");
+  }
+  return stats;
+};
+if (!usePosixChmod) {
+  fs.writeFile = async (file, data, options) => {
+    if (
+      lockManifestWrites &&
+      targetId &&
+      String(file).includes(targetId) &&
+      path.basename(String(file)).startsWith(".luopian-job.json")
+    ) {
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    }
+    return originalWriteFile(file, data, options);
+  };
+}
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+try {
+  const started = await engine.startJob(${JSON.stringify(input(good))});
+  targetId = started.id;
+  let view = await engine.getJob(started.id);
+  while (view && view.status === "running") {
+    await new Promise((r) => setTimeout(r, 25));
+    view = await engine.getJob(started.id);
+  }
+  const jobDir = path.join(rootDir, started.id);
+  const pendingManifest = JSON.parse(await originalReadFile(path.join(jobDir, ${JSON.stringify(jobManifest)}), "utf8"));
+  if (usePosixChmod) await originalChmod(lockedPath, 0o600);
+  else await originalWriteFile(lockedPath, "synthetic video");
+  await originalMkdir(path.join(jobDir, "files"), { mode: 0o700, recursive: true });
+  lockManifestWrites = true;
+  if (usePosixChmod) await originalChmod(jobDir, 0o500);
+
+  const firstSave = await engine.openJobFile(started.id);
+  const secondSave = await engine.openJobFile(started.id);
+  const firstHash = firstSave.status === 200
+    ? createHash("sha256").update(Buffer.from(await firstSave.arrayBuffer())).digest("hex")
+    : null;
+  const secondHash = secondSave.status === 200
+    ? createHash("sha256").update(Buffer.from(await secondSave.arrayBuffer())).digest("hex")
+    : null;
+  const staleManifest = JSON.parse(await originalReadFile(path.join(jobDir, ${JSON.stringify(jobManifest)}), "utf8"));
+  await engine.shutdownDownloads();
+  console.log(JSON.stringify({
+    id: started.id,
+    lockedOnce,
+    pendingReady: pendingManifest.ready,
+    firstHttp: firstSave.status,
+    secondHttp: secondSave.status,
+    firstHash,
+    secondHash,
+    staleFinishedAt: staleManifest.finishedAt,
+    staleReady: staleManifest.ready,
+  }));
+} catch (error) {
+  if (usePosixChmod && targetId) await originalChmod(path.join(rootDir, targetId), 0o700).catch(() => undefined);
+  if (usePosixChmod && lockedPath) await originalChmod(lockedPath, 0o600).catch(() => undefined);
+  throw error;
+}`;
+
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", firstScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const firstResult = JSON.parse(first.stdout);
+    lockedJobDir = path.join(directory, firstResult.id);
+    lockedStagedFile = path.join(lockedJobDir, "transfer", stagedName);
+    const publishedFile = path.join(lockedJobDir, "files", stagedName);
+
+    assert.equal(firstResult.lockedOnce, true);
+    assert.deepEqual(firstResult.pendingReady, { filename: stagedName, bytes: 15, verify: true });
+    assert.equal(firstResult.firstHttp, 200);
+    assert.equal(firstResult.secondHttp, 200);
+    assert.equal(firstResult.firstHash, expectedHash);
+    assert.equal(firstResult.secondHash, expectedHash);
+    assert.equal(firstResult.staleFinishedAt, null);
+    assert.deepEqual(firstResult.staleReady, { filename: stagedName, bytes: 15, verify: true });
+    assert.equal(await readFile(publishedFile, "utf8"), "synthetic video");
+
+    if (usePosixChmod) {
+      await chmod(lockedJobDir, 0o700);
+    }
+
+    const secondScript = `import { createHash } from "node:crypto";
+const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(firstResult.id)});
+const saveRes = await engine.openJobFile(${JSON.stringify(firstResult.id)});
+const hash = saveRes.status === 200
+  ? createHash("sha256").update(Buffer.from(await saveRes.arrayBuffer())).digest("hex")
+  : null;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  status: found?.status,
+  bytes: found?.bytes,
+  filename: found?.filename,
+  http: saveRes.status,
+  hash,
+}));`;
+
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", secondScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(second.stdout), {
+      status: "done",
+      bytes: 15,
+      filename: stagedName,
+      http: 200,
+      hash: expectedHash,
+    });
+    await assert.rejects(() => access(path.join(lockedJobDir, "transfer")), { code: "ENOENT" });
+    assert.equal(await readFile(publishedFile, "utf8"), "synthetic video");
+    const finalManifest = JSON.parse(await readFile(path.join(lockedJobDir, jobManifest), "utf8"));
+    assert.equal(finalManifest.view.status, "done");
+    assert.equal(typeof finalManifest.finishedAt, "number");
+    assert.equal(finalManifest.ready, undefined);
+
+    // Subcase B: ready.verify without bytes (legacy or unknown pre-size) preserves published files/ rather than deleting.
+    const legacyDir = await mkdtemp(path.join(temp, "reverify-nobytes-dest-"));
+    const legacyId = randomUUID();
+    const legacyPublished = path.join(legacyDir, legacyId, "files", stagedName);
+    await mkdir(path.dirname(legacyPublished), { recursive: true });
+    await writeFile(legacyPublished, "synthetic video");
+    await saveManifest(legacyDir, legacyId, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      staged: true,
+      ready: { filename: stagedName, verify: true },
+      view: {
+        ...input(good),
+        output: "mp4",
+        id: legacyId,
+        status: "error",
+        percent: null,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: "Storage error",
+        startedAt: Date.now() - 1000,
+      },
+    });
+    const legacyRestartScript = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(legacyId)});
+const http = (await engine.openJobFile(${JSON.stringify(legacyId)})).status;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ status: found?.status, http }));`;
+    const legacyRestart = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", legacyRestartScript],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: legacyDir, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(legacyRestart.stdout), { status: "error", http: 404 });
+    assert.equal(await readFile(legacyPublished, "utf8"), "synthetic video");
+    const legacyManifest = JSON.parse(await readFile(path.join(legacyDir, legacyId, jobManifest), "utf8"));
+    assert.equal(legacyManifest.unverified, true);
+    assert.equal(legacyManifest.ready, undefined);
+    assert.equal(legacyManifest.view.status, "error");
+  },
+);
+
+portable(
+  "post-verify lstat EIO preserves original bytes on ready.verify so a frame-truncated playable MP3 is rejected",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const mp3Name = `片段 [${audioVideo}].mp3`;
+    const mp3Input = { url: video(audioVideo), quality: "best", output: "mp3", lang: "en" };
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const originalLstat = fs.lstat;
+    const originalRename = fs.rename;
+    const originalWriteFile = fs.writeFile;
+
+    let targetId = "";
+    let lstatCount = 0;
+    let truncateOnPendingCommit = false;
+    let observedPendingManifest = null;
+
+    const mockedLstat = t.mock.method(fs, "lstat", async (target, ...rest) => {
+      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)) {
+        lstatCount += 1;
+        if (lstatCount === 2) {
+          throw Object.assign(new Error("io error"), { code: "EIO" });
+        }
+      }
+      return originalLstat(target, ...rest);
+    });
+    const mockedRename = t.mock.method(fs, "rename", async (from, to) => {
+      if (targetId && String(to).includes(targetId) && path.basename(String(to)) === jobManifest) {
+        const saved = JSON.parse(await readFile(String(from), "utf8").catch(() => "null"));
+        if (saved?.ready?.verify === true && saved?.view?.id === targetId) {
+          observedPendingManifest = saved;
+          if (truncateOnPendingCommit) {
+            await originalWriteFile(path.join(root, targetId, "transfer", mp3Name), "synthet");
+          }
+        }
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockedLstat.mock.restore();
+      mockedRename.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // Subcase A: post-verify lstat hits EIO, then MP3 is truncated to a shorter playable frame sequence.
+    lstatCount = 0;
+    truncateOnPendingCommit = true;
+    observedPendingManifest = null;
+    const truncated = await engine.startJob(mp3Input);
+    targetId = truncated.id;
+    const failedTruncated = await waitFor(
+      truncated,
+      (item) => item.status === "error" && item.error !== "Storage error",
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.equal(failedTruncated.status, "error");
+    assert.match(failedTruncated.error ?? "", /complete file/);
+    assert.equal((await engine.openJobFile(truncated.id)).status, 404);
+
+    // Subcase B: control with the same post-verify lstat EIO and an intact 15-byte MP3 recovers cleanly.
+    lstatCount = 0;
+    truncateOnPendingCommit = false;
+    observedPendingManifest = null;
+    targetId = "";
+    const intact = await engine.startJob(mp3Input);
+    targetId = intact.id;
+    const doneIntact = await waitFor(intact, (item) => item.status === "done");
+    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.equal(doneIntact.filename, mp3Name);
+
+    const intactRes = await engine.openJobFile(intact.id);
+    assert.equal(intactRes.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(Buffer.from(await intactRes.arrayBuffer()))
+        .digest("hex"),
+      expectedHash,
+    );
+  },
+);
+
+portable(
+  "pre-verify lstat EIO on MP3 recovers intact audio via file-handle fallback and never publishes frame-truncated MP3 in-service or across restart",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const mp3Name = `片段 [${audioVideo}].mp3`;
+    const mp3Input = { url: video(audioVideo), quality: "best", output: "mp3", lang: "en" };
+    const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
+    const originalLstat = fs.lstat;
+    const originalOpen = fs.open;
+    const originalRename = fs.rename;
+    const originalWriteFile = fs.writeFile;
+
+    let failLstatCalls = new Set();
+    let failOpenCalls = new Set();
+    let lstatCalls = 0;
+    let openCalls = 0;
+    let overwriteOnPendingCommit = null;
+    let observedPendingManifest = null;
+    let targetId = "";
+
+    const mockedLstat = t.mock.method(fs, "lstat", async (target, ...rest) => {
+      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)) {
+        lstatCalls += 1;
+        if (failLstatCalls.has(lstatCalls)) {
+          throw Object.assign(new Error("io error"), { code: "EIO" });
+        }
+      }
+      return originalLstat(target, ...rest);
+    });
+    const mockedOpen = t.mock.method(fs, "open", async (target, ...rest) => {
+      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)) {
+        openCalls += 1;
+        if (failOpenCalls.has(openCalls)) {
+          throw Object.assign(new Error("io error"), { code: "EIO" });
+        }
+      }
+      return originalOpen(target, ...rest);
+    });
+    const mockedRename = t.mock.method(fs, "rename", async (from, to) => {
+      if (targetId && String(to).includes(targetId) && path.basename(String(to)) === jobManifest) {
+        const saved = JSON.parse(await readFile(String(from), "utf8").catch(() => "null"));
+        if (saved?.ready?.verify === true && saved?.view?.id === targetId) {
+          observedPendingManifest = saved;
+          if (overwriteOnPendingCommit !== null) {
+            await originalWriteFile(
+              path.join(root, targetId, "transfer", mp3Name),
+              overwriteOnPendingCommit,
+            );
+          }
+        }
+      }
+      return originalRename(from, to);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mockedLstat.mock.restore();
+      mockedOpen.mock.restore();
+      mockedRename.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const resetCase = (lstatSet, openSet, overwrite = null) => {
+      failLstatCalls = new Set(lstatSet);
+      failOpenCalls = new Set(openSet);
+      lstatCalls = 0;
+      openCalls = 0;
+      overwriteOnPendingCommit = overwrite;
+      observedPendingManifest = null;
+      targetId = "";
+    };
+
+    // Subcase A: pre-verify lstat #1 throws EIO on MP3, open + handle.stat() recovers -> done / 200.
+    resetCase([1], []);
+    const handleMp3 = await engine.startJob(mp3Input);
+    targetId = handleMp3.id;
+    const doneHandle = await waitFor(handleMp3, (item) => item.status === "done");
+    assert.equal(doneHandle.filename, mp3Name);
+    const handleRes = await engine.openJobFile(handleMp3.id);
+    assert.equal(handleRes.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(Buffer.from(await handleRes.arrayBuffer()))
+        .digest("hex"),
+      expectedHash,
+    );
+
+    // Subcase B: pre-verify lstat #1 + post-verify lstat #2 hit EIO while open captures 15 bytes.
+    resetCase([1, 2], [], "synthet");
+    const truncatedHybridMp3 = await engine.startJob(mp3Input);
+    targetId = truncatedHybridMp3.id;
+    const failedHybridMp3 = await waitFor(
+      truncatedHybridMp3,
+      (item) => item.status === "error" && /complete file/.test(item.error ?? ""),
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.equal(failedHybridMp3.status, "error");
+    assert.equal((await engine.openJobFile(truncatedHybridMp3.id)).status, 404);
+
+    resetCase([1, 2], []);
+    const intactHybridMp3 = await engine.startJob(mp3Input);
+    targetId = intactHybridMp3.id;
+    const doneHybridMp3 = await waitFor(intactHybridMp3, (item) => item.status === "done");
+    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.equal(doneHybridMp3.filename, mp3Name);
+    const intactHybridRes = await engine.openJobFile(intactHybridMp3.id);
+    assert.equal(intactHybridRes.status, 200);
+    assert.equal(
+      createHash("sha256")
+        .update(Buffer.from(await intactHybridRes.arrayBuffer()))
+        .digest("hex"),
+      expectedHash,
+    );
+
+    // Subcase C: both pre-verify lstat #1 and open #1 fail EIO on MP3, frame-truncated playable "synthet" in-service.
+    resetCase([1], [1], "synthet");
+    const unknownInService = await engine.startJob(mp3Input);
+    targetId = unknownInService.id;
+    const unverifiedInService = await waitFor(
+      unknownInService,
+      (item) => item.status === "error" && /interrupted/.test(item.error ?? ""),
+    );
+    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, verify: true });
+    assert.equal(observedPendingManifest?.ready?.bytes, undefined);
+    assert.equal(unverifiedInService.status, "error");
+    assert.equal((await engine.openJobFile(unknownInService.id)).status, 404);
+    const inServiceManifest = JSON.parse(
+      await readFile(path.join(root, unknownInService.id, jobManifest), "utf8"),
+    );
+    assert.equal(inServiceManifest.unverified, true);
+    assert.equal(inServiceManifest.ready, undefined);
+
+    // Subcase D: both pre-verify lstat #1 and open #1 fail EIO on MP3, truncated before restart.
+    const directory = await mkdtemp(path.join(temp, "mp3-preverify-restart-"));
+    const childScript1 = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const rootDir = ${JSON.stringify(directory)};
+const mp3Name = ${JSON.stringify(mp3Name)};
+const originalLstat = fs.lstat;
+const originalOpen = fs.open;
+const originalRename = fs.rename;
+const originalReadFile = fs.readFile;
+let targetId = "";
+let lstatCount = 0;
+let openCount = 0;
+fs.lstat = async (target, ...rest) => {
+  if (targetId && path.resolve(String(target)) === path.join(rootDir, targetId, "transfer", mp3Name)) {
+    lstatCount += 1;
+    if (lstatCount === 1) throw Object.assign(new Error("io error"), { code: "EIO" });
+  }
+  return originalLstat(target, ...rest);
+};
+fs.open = async (target, ...rest) => {
+  if (targetId && path.resolve(String(target)) === path.join(rootDir, targetId, "transfer", mp3Name)) {
+    openCount += 1;
+    if (openCount === 1) throw Object.assign(new Error("io error"), { code: "EIO" });
+  }
+  return originalOpen(target, ...rest);
+};
+fs.rename = async (from, to) => {
+  const result = await originalRename(from, to);
+  if (targetId && String(to).includes(targetId) && path.basename(String(to)) === ${JSON.stringify(jobManifest)}) {
+    const saved = JSON.parse(await originalReadFile(String(to), "utf8").catch(() => "null"));
+    if (saved?.ready?.verify === true && saved?.view?.id === targetId) {
+      console.log(JSON.stringify({ id: targetId, ready: saved.ready }));
+      process.exit(0);
+    }
+  }
+  return result;
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const started = await engine.startJob(${JSON.stringify(mp3Input)});
+targetId = started.id;
+setInterval(() => {}, 1000);`;
+
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", childScript1],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const { id: restartId, ready: committedReady } = JSON.parse(first.stdout);
+    assert.deepEqual(committedReady, { filename: mp3Name, verify: true });
+    assert.equal(committedReady.bytes, undefined);
+
+    const restartStaged = path.join(directory, restartId, "transfer", mp3Name);
+    await writeFile(restartStaged, "synthet");
+
+    const childScript2 = `const engine = await import(${JSON.stringify(engineUrl)});
+const jobs = await engine.listJobs();
+const found = jobs.find((item) => item.id === ${JSON.stringify(restartId)});
+const http = (await engine.openJobFile(${JSON.stringify(restartId)})).status;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ status: found?.status, http }));`;
+
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", childScript2],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    assert.deepEqual(JSON.parse(second.stdout), { status: "error", http: 404 });
+    const restartManifest = JSON.parse(
+      await readFile(path.join(directory, restartId, jobManifest), "utf8"),
+    );
+    assert.equal(restartManifest.unverified, true);
+    assert.equal(restartManifest.ready, undefined);
+    assert.equal(restartManifest.view.status, "error");
+    assert.equal(await readFile(restartStaged, "utf8"), "synthet");
+  },
+);

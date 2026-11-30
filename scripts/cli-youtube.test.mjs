@@ -15,7 +15,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { normalizeVideoUrl, VIDEO_FILENAME, videoArgs } from "../shared/video.mjs";
+import {
+  LIVE_MATCH_FILTER,
+  normalizeVideoUrl,
+  VIDEO_FILENAME,
+  videoArgs,
+} from "../shared/video.mjs";
 
 const id = "abcDEF123_9";
 const url = `https://www.youtube.com/watch?v=${id}`;
@@ -60,9 +65,11 @@ test("caps both 1080p format branches and prevents skipped fragments from succee
   assert.ok(limited.includes("--abort-on-unavailable-fragments"));
   assert.ok(limited.includes("--ignore-config"));
   assert.ok(limited.includes("--no-playlist"));
+  assert.equal(limited[limited.indexOf("--match-filter") + 1], LIVE_MATCH_FILTER);
   assert.ok(limited.includes("node:/tools/node"));
   const best = videoArgs({ quality: "best", ...common });
   assert.equal(best[best.indexOf("--format") + 1], "bv*+ba/b");
+  assert.equal(best[best.indexOf("--match-filter") + 1], LIVE_MATCH_FILTER);
 });
 
 function runCli(args, { input = "", env = {} } = {}) {
@@ -111,8 +118,44 @@ if (args.includes("--version")) {
   process.exit(0);
 }
 writeFileSync(process.env.LUOPIAN_TEST_ARGS, JSON.stringify(args));
+function printFile(prefix) {
+  for (let index = 0; index < args.length - 2; index++) {
+    if (args[index] === "--print-to-file" && args[index + 1].startsWith(prefix)) {
+      return args[index + 2];
+    }
+  }
+  return null;
+}
+const liveFile = printFile("pre_process:");
 if (process.env.LUOPIAN_TEST_MODE === "exit") process.exit(8);
 if (process.env.LUOPIAN_TEST_MODE === "empty") process.exit(0);
+if (process.env.LUOPIAN_TEST_MODE === "bili-filtered") process.exit(0);
+if (process.env.LUOPIAN_TEST_MODE === "live") {
+  if (liveFile) writeFileSync(liveFile, JSON.stringify({ is_live: true, live_status: "is_live" }) + "\\n");
+  process.exit(0);
+}
+if (process.env.LUOPIAN_TEST_MODE === "upcoming") {
+  if (liveFile) writeFileSync(liveFile, JSON.stringify({ is_live: false, live_status: "is_upcoming" }) + "\\n");
+  process.exit(0);
+}
+if (process.env.LUOPIAN_TEST_MODE === "post-live") {
+  if (liveFile) writeFileSync(liveFile, JSON.stringify({ is_live: false, live_status: "post_live" }) + "\\n");
+  process.exit(0);
+}
+if (process.env.LUOPIAN_TEST_MODE === "early-upcoming") {
+  console.error("ERROR: [youtube] " + args.at(-1) + ": This live event will begin in 2 hours.");
+  process.exit(1);
+}
+if (process.env.LUOPIAN_TEST_MODE === "early-live") {
+  console.error("ERROR: [youtube] " + args.at(-1) + ": Live stream recording is not available.");
+  process.exit(1);
+}
+if (process.env.LUOPIAN_TEST_MODE === "was-live" && liveFile) {
+  writeFileSync(liveFile, JSON.stringify({ is_live: false, live_status: "was_live" }) + "\\n");
+}
+if (process.env.LUOPIAN_TEST_MODE === "missing-live" && liveFile) {
+  writeFileSync(liveFile, "{}\\n");
+}
 const extension = args.includes("--audio-format") && process.env.LUOPIAN_TEST_MODE !== "wrong-format"
   ? "mp3"
   : "mp4";
@@ -140,7 +183,7 @@ if (process.env.LUOPIAN_TEST_MODE === "signal") {
     process.exit(12);
   }
   if (!existsSync(out)) writeFileSync(out, "sample video bytes");
-  writeFileSync(args[args.indexOf("--print-to-file") + 2], JSON.stringify(out) + "\\n");
+  writeFileSync(printFile("after_move:"), JSON.stringify(out) + "\\n");
 }
 `,
   );
@@ -427,4 +470,67 @@ test("doctor names only the required tools that are missing", (t) => {
   assert.match(result.stdout, /ffmpeg test version/);
   assert.match(result.stderr, /Install or update curl, then run luopian doctor again/);
   assert.doesNotMatch(result.stderr, /yt-dlp and ffmpeg/);
+});
+
+test("CLI reports live, upcoming and post-live streams clearly in Chinese and English", (t) => {
+  for (const [mode, lang, expected] of [
+    ["live", "zh", /正在进行的直播/],
+    ["live", "en", /Live streams cannot be downloaded/i],
+    ["upcoming", "zh", /直播尚未开播/],
+    ["upcoming", "en", /not started yet/i],
+    ["post-live", "zh", /回放处理中，请稍后重试/],
+    ["post-live", "en", /replay is still processing/i],
+  ]) {
+    const { env, outDir } = fixture(t);
+    const result = runCli(["-o", outDir, url], {
+      env: { ...env, LUOPIAN_LANG: lang, LUOPIAN_TEST_MODE: mode },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, expected);
+    assert.deepEqual(readdirSync(outDir), []);
+  }
+  for (const [mode, lang, expected] of [
+    ["early-upcoming", "zh", /直播尚未开播/],
+    ["early-upcoming", "en", /not started yet/i],
+    ["early-live", "zh", /正在进行的直播/],
+    ["early-live", "en", /Live streams cannot be downloaded/i],
+  ]) {
+    const { env, outDir } = fixture(t);
+    const result = runCli(["-o", outDir, url], {
+      env: { ...env, LUOPIAN_LANG: lang, LUOPIAN_TEST_MODE: mode },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stderr, /退出码|exit code/i);
+    assert.deepEqual(readdirSync(outDir), []);
+  }
+});
+
+test("CLI allows replays and missing live metadata, and keeps empty or Bilibili-filtered exits distinct", (t) => {
+  for (const mode of ["was-live", "missing-live"]) {
+    const { env, outDir } = fixture(t);
+    const result = runCli(["-o", outDir, url], {
+      env: { ...env, LUOPIAN_TEST_MODE: mode },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readdirSync(outDir), ["example.mp4"]);
+  }
+
+  for (const [target, mode] of [
+    [url, "empty"],
+    ["https://www.bilibili.com/video/BV1bK411W797?p=2", "bili-filtered"],
+  ]) {
+    const { argsFile, env, outDir } = fixture(t);
+    const result = runCli(["-o", outDir, target], {
+      env: { ...env, LUOPIAN_TEST_MODE: mode },
+    });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /complete file in the requested format/i);
+    assert.doesNotMatch(result.stderr, /live|started yet|replay/i);
+    assert.deepEqual(readdirSync(outDir), []);
+    if (mode === "bili-filtered") {
+      const args = JSON.parse(readFileSync(argsFile, "utf8"));
+      assert.equal(args[args.indexOf("--break-match-filters") + 1], "!playlist_index");
+    }
+  }
 });

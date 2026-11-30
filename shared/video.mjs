@@ -1,5 +1,10 @@
 /** @typedef {"best" | "hd1080"} Quality */
 /** @typedef {(typeof OUTPUTS)[number]} Output */
+/** @typedef {"live" | "upcoming" | "post_live"} LiveRejection */
+
+export const LIVE_MATCH_FILTER =
+  "!is_live & live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live";
+export const LIVE_PRINT_TEMPLATE = "%(.{is_live,live_status})j";
 
 const YOUTUBE_HOSTS = new Set([
   "youtube.com",
@@ -215,6 +220,62 @@ export function verifyArgs(file, output = "mp4") {
   ];
 }
 
+/**
+ * Classifies an unsupported live state from yt-dlp metadata.
+ * Normal videos, finished replays (`was_live`), and missing fields return `null`.
+ * @param {unknown} raw
+ * @returns {LiveRejection | null}
+ */
+export function parseLiveState(raw) {
+  let info = raw;
+  if (typeof raw === "string") {
+    try {
+      info = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!info || typeof info !== "object") return null;
+  const { is_live: isLive, live_status: status } = /** @type {Record<string, unknown>} */ (info);
+  if (isLive === true || status === "is_live") return "live";
+  if (status === "is_upcoming") return "upcoming";
+  if (status === "post_live") return "post_live";
+  return null;
+}
+
+/**
+ * Fallback classification from a yt-dlp ERROR line when pre_process metadata is unavailable.
+ * @param {string | null | undefined} detail
+ * @returns {LiveRejection | null}
+ */
+export function liveStateFromError(detail) {
+  if (!detail) return null;
+  if (/this live event will begin|premieres in/i.test(detail)) return "upcoming";
+  if (/post[- ]?live|live stream recording is being processed/i.test(detail)) return "post_live";
+  if (/live stream recording is not available|is currently live/i.test(detail)) return "live";
+  return null;
+}
+
+/** @param {string} stderr @returns {"corrupt" | "unavailable"} */
+export function classifyVerifyFailure(stderr) {
+  if (!stderr) return "unavailable";
+  if (
+    /permission denied|operation not permitted|input\/output error|i\/o error|device or resource busy|resource temporarily unavailable|no such file or directory|cannot allocate memory/i.test(
+      stderr,
+    )
+  ) {
+    return "unavailable";
+  }
+  if (
+    /invalid data found when processing input|moov atom not found|ebml header parsing failed|header missing|failed to find two consecutive mpeg audio frames|matches no streams|does not contain any stream|invalid nal unit|packet corrupt/i.test(
+      stderr,
+    )
+  ) {
+    return "corrupt";
+  }
+  return "unavailable";
+}
+
 /** @param {{ url: string, quality: Quality, ffmpeg: string | null, nodeBin: string | null, output?: Output }} options */
 export function videoArgs({ url, quality, ffmpeg, nodeBin, output = "mp4" }) {
   const limit = quality === "hd1080" ? "[height<=1080]" : "";
@@ -235,6 +296,8 @@ export function videoArgs({ url, quality, ffmpeg, nodeBin, output = "mp4" }) {
     "--fragment-retries",
     "3",
     "--windows-filenames",
+    "--match-filter",
+    LIVE_MATCH_FILTER,
   ];
   if (output === "mp3") {
     args.push("--format", "ba/b", "--extract-audio", "--audio-format", "mp3");

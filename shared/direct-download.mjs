@@ -314,13 +314,35 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
   });
 }
 
-/** @param {string} directory @param {string} url */
-async function recovery(directory, url) {
+/** @param {unknown} error */
+function isFsError(error) {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      "code" in error &&
+      typeof (/** @type {{ code?: unknown }} */ (error).code) === "string",
+  );
+}
+
+/** @param {string} directory @param {string} url @returns {Promise<{ kind: 'state', state: Recovery } | { kind: 'none' } | { kind: 'unreadable', error: unknown }>} */
+async function readRecovery(directory, url) {
+  const filename = path.join(directory, stateName);
+  let size;
   try {
-    const filename = path.join(directory, stateName);
-    const size = await fileSize(filename);
-    if (size === null || size > 8192) return null;
-    const state = /** @type {Recovery} */ (JSON.parse(await readFile(filename, "utf8")));
+    size = await fileSize(filename);
+  } catch (error) {
+    return isFsError(error) ? { kind: "unreadable", error } : { kind: "none" };
+  }
+  if (size === null || size > 8192) return { kind: "none" };
+  let raw;
+  try {
+    raw = await readFile(filename, "utf8");
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return { kind: "none" };
+    return isFsError(error) ? { kind: "unreadable", error } : { kind: "none" };
+  }
+  try {
+    const state = /** @type {Recovery} */ (JSON.parse(raw));
     const meta = state.meta;
     const v = meta?.validator;
     if (
@@ -341,11 +363,11 @@ async function recovery(directory, url) {
             (meta.length === null || state.bytes < meta.length)
         : state.writer === undefined || (Number.isSafeInteger(state.writer) && state.writer >= 0))
     )
-      return state;
+      return { kind: "state", state };
   } catch {
     /* A missing or invalid checkpoint means starting fresh. */
   }
-  return null;
+  return { kind: "none" };
 }
 
 /** @param {string} directory @param {Recovery} state */
@@ -497,7 +519,7 @@ async function curlDownload(options, part, state) {
     size !== null &&
     (meta.length === null || meta.length === size)
   ) {
-    return { part, filename: resume?.filename ?? meta.filename };
+    return { part, filename: resume?.filename ?? meta.filename, bytes: size };
   }
   // Keep only bytes from a response that can be checked on the next attempt.
   if (
@@ -643,16 +665,12 @@ async function ariaDownload(options, part, state) {
     throw new FileDownloadError(download.writeFailure);
   }
   const responses = await verifyAriaLog(options.directory, meta.validator);
-  if (
-    download.code === 0 &&
-    !download.error &&
-    responses.verified &&
-    (await fileSize(part)) === meta.length &&
-    (await fileSize(`${part}.aria2`)) === null
-  ) {
+  const size =
+    download.code === 0 && !download.error && responses.verified ? await fileSize(part) : null;
+  if (size !== null && size === meta.length && (await fileSize(`${part}.aria2`)) === null) {
     await rm(path.join(options.directory, stateName), { force: true });
     await rm(log, { force: true });
-    return { part, filename: meta.filename };
+    return { part, filename: meta.filename, bytes: size };
   }
   // A server that declines range requests can still be downloaded with curl.
   if (
@@ -679,7 +697,9 @@ export async function downloadDirectFile(options) {
   if (!(await lstat(options.directory)).isDirectory())
     throw new Error("Unexpected transfer directory");
   const part = path.join(options.directory, partialName);
-  const saved = await recovery(options.directory, options.url);
+  const loaded = await readRecovery(options.directory, options.url);
+  if (loaded.kind === "unreadable") throw new FileDownloadError("write");
+  const saved = loaded.kind === "state" ? loaded.state : null;
   if (saved?.backend === "aria2" && saved.writer && !(await waitForProcessExit(saved.writer))) {
     throw new FileDownloadError("transfer");
   }
@@ -688,11 +708,24 @@ export async function downloadDirectFile(options) {
     : curlDownload(options, part, saved);
 }
 
+/** @param {string} directory @param {string} url @returns {Promise<'present' | 'none' | 'unknown'>} */
+export async function inspectDirectCheckpoint(directory, url) {
+  const loaded = await readRecovery(directory, url);
+  if (loaded.kind === "unreadable") return "unknown";
+  if (loaded.kind === "none") return "none";
+  const saved = loaded.state;
+  const part = path.join(directory, partialName);
+  try {
+    if (saved.backend === "aria2") {
+      return (await canResumeAria(directory, part, saved)) ? "present" : "none";
+    }
+    return recoverableBytes(saved, (await fileSize(part)) ?? 0) > 0 ? "present" : "none";
+  } catch (error) {
+    return isFsError(error) ? "unknown" : "none";
+  }
+}
+
 /** @param {string} directory @param {string} url */
 export async function hasDirectCheckpoint(directory, url) {
-  const saved = await recovery(directory, url);
-  if (!saved) return false;
-  const part = path.join(directory, partialName);
-  if (saved.backend === "aria2") return canResumeAria(directory, part, saved);
-  return recoverableBytes(saved, (await fileSize(part)) ?? 0) > 0;
+  return (await inspectDirectCheckpoint(directory, url)) === "present";
 }

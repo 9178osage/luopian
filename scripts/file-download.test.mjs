@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import fs from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -14,6 +16,7 @@ import { brewPathEnv, resolveTools } from "../cli/tools.mjs";
 import {
   downloadDirectFile,
   hasDirectCheckpoint,
+  inspectDirectCheckpoint,
   safeFilename,
 } from "../shared/direct-download.mjs";
 import { processIsAlive } from "../shared/process-lifetime.mjs";
@@ -837,3 +840,343 @@ for (const headStatus of [503, 302, 404, 405]) {
     },
   );
 }
+
+test("inspectDirectCheckpoint returns unknown when transfer.json hits EIO and none on bad JSON", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-direct-inspect-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const url = "https://example.com/archive.bin";
+  assert.equal(await inspectDirectCheckpoint(directory, url), "none");
+
+  const metaPath = path.join(directory, "transfer.json");
+  await writeFile(metaPath, "{bad json");
+  assert.equal(await inspectDirectCheckpoint(directory, url), "none");
+
+  await writeFile(
+    metaPath,
+    JSON.stringify({
+      url,
+      backend: "curl",
+      bytes: 131072,
+      meta: {
+        resource: "a".repeat(64),
+        validator: '"v1"',
+        filename: "archive.bin",
+        length: 262144,
+      },
+    }),
+  );
+  await writeFile(path.join(directory, "transfer.part"), Buffer.alloc(131072, 1));
+  assert.equal(await inspectDirectCheckpoint(directory, url), "present");
+
+  const originalReadFile = fs.readFile;
+  const mocked = t.mock.method(fs, "readFile", async (target, ...rest) => {
+    if (path.resolve(String(target)) === metaPath) {
+      throw Object.assign(new Error("input/output error"), { code: "EIO" });
+    }
+    return originalReadFile(target, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  assert.equal(await inspectDirectCheckpoint(directory, url), "unknown");
+  assert.equal(await hasDirectCheckpoint(directory, url), false);
+});
+
+test(
+  "transient EIO reading curl checkpoint metadata preserves 128 KiB progress and resumes from Range offset",
+  { skip: curlMissing },
+  async (t) => {
+    const firstHalf = Buffer.alloc(128 * 1024, 0x41);
+    const secondHalf = Buffer.alloc(128 * 1024, 0x42);
+    const complete = Buffer.concat([firstHalf, secondHalf]);
+    const expectedHash = createHash("sha256").update(complete).digest("hex");
+    const ranges = [];
+    const server = await fixture(t, (req, res) => {
+      res.setHeader("ETag", '"range-eio"');
+      res.setHeader("Content-Disposition", "attachment; filename=big.bin");
+      ranges.push(req.headers.range ?? null);
+      if (!req.headers.range) {
+        res.setHeader("Content-Length", complete.length);
+        res.write(firstHalf, () => setTimeout(() => res.destroy(), 60));
+        return;
+      }
+      const match = /^bytes=(\d+)-$/.exec(req.headers.range);
+      assert.ok(match, `Unexpected range header: ${req.headers.range}`);
+      const start = Number(match[1]);
+      res.writeHead(206, {
+        "Content-Range": `bytes ${start}-${complete.length - 1}/${complete.length}`,
+        "Content-Length": complete.length - start,
+      });
+      res.end(complete.subarray(start));
+    });
+    if (!server) return;
+
+    const workRoot = await mkdtemp(path.join(os.tmpdir(), "luopian-direct-eio-"));
+    t.after(() => rm(workRoot, { recursive: true, force: true }));
+    const childEnv = {
+      ...env,
+      LUOPIAN_DESKTOP: "1",
+      LUOPIAN_ROOT: workRoot,
+      LUOPIAN_SINGLE_INSTANCE: "1",
+      LUOPIAN_TEST_FILE: server.url,
+    };
+
+    const firstScript = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalReadFile = fs.readFile;
+let injected = 0;
+fs.readFile = async (target, ...rest) => {
+  if (path.basename(String(target)) === "transfer.json") {
+    injected += 1;
+    throw Object.assign(new Error("input/output error"), { code: "EIO" });
+  }
+  return originalReadFile(target, ...rest);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineModule)});
+const started = await engine.startJob({ url: process.env.LUOPIAN_TEST_FILE });
+let view = await engine.getJob(started.id);
+while (view && view.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  view = await engine.getJob(started.id);
+}
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: started.id, status: view?.status, injected }));`;
+
+    const first = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", firstScript],
+      { env: childEnv, timeout: 15000 },
+    );
+    const { id, status, injected } = JSON.parse(first.stdout);
+    assert.equal(status, "error");
+    assert.ok(injected >= 1);
+
+    const transferDir = path.join(workRoot, id, "transfer");
+    assert.equal((await stat(path.join(transferDir, "transfer.part"))).size, 131072);
+    const savedMeta = JSON.parse(await readFile(path.join(transferDir, "transfer.json"), "utf8"));
+    assert.equal(savedMeta.bytes, 131072);
+
+    const secondScript = `const engine = await import(${JSON.stringify(engineModule)});
+const retried = await engine.retryJob(${JSON.stringify(id)}, "en");
+let view = await engine.getJob(retried.id);
+while (view && (view.status === "queued" || view.status === "running")) {
+  await new Promise((r) => setTimeout(r, 25));
+  view = await engine.getJob(retried.id);
+}
+const res = await engine.openJobFile(${JSON.stringify(id)});
+const bytes = res.status === 200 ? Buffer.from(await res.arrayBuffer()) : null;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  sameId: retried.id === ${JSON.stringify(id)},
+  status: view?.status,
+  http: res.status,
+  size: bytes?.length ?? null,
+}));`;
+
+    const second = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", secondScript],
+      { env: childEnv, timeout: 15000 },
+    );
+    assert.deepEqual(JSON.parse(second.stdout), {
+      sameId: true,
+      status: "done",
+      http: 200,
+      size: 262144,
+    });
+    assert.deepEqual(ranges, [null, "bytes=131072-"]);
+    const published = await readFile(path.join(workRoot, id, "files", "big.bin"));
+    assert.equal(createHash("sha256").update(published).digest("hex"), expectedHash);
+  },
+);
+
+test(
+  "restart recovery with transient EIO on transfer.json preserves both completed 256 KiB and partial 128 KiB curl files",
+  { skip: curlMissing },
+  async (t) => {
+    const firstHalf = Buffer.alloc(128 * 1024, 0x41);
+    const secondHalf = Buffer.alloc(128 * 1024, 0x42);
+    const complete = Buffer.concat([firstHalf, secondHalf]);
+    const expectedHash = createHash("sha256").update(complete).digest("hex");
+    let mode = "complete";
+    const partialRanges = [];
+    const server = await fixture(t, (req, res) => {
+      res.setHeader("ETag", '"eio-restart"');
+      res.setHeader("Content-Disposition", "attachment; filename=bundle.bin");
+      if (mode === "complete") {
+        res.writeHead(200, { "Content-Length": complete.length });
+        res.end(complete);
+        return;
+      }
+      partialRanges.push(req.headers.range ?? null);
+      if (!req.headers.range) {
+        res.setHeader("Content-Length", complete.length);
+        res.write(firstHalf, () => setTimeout(() => res.destroy(), 60));
+        return;
+      }
+      const match = /^bytes=(\d+)-$/.exec(req.headers.range);
+      assert.ok(match, `Unexpected range header: ${req.headers.range}`);
+      const start = Number(match[1]);
+      res.writeHead(206, {
+        "Content-Range": `bytes ${start}-${complete.length - 1}/${complete.length}`,
+        "Content-Length": complete.length - start,
+      });
+      res.end(complete.subarray(start));
+    });
+    if (!server) return;
+
+    // Subcase A: all 256 KiB downloaded with transfer.json on disk, interrupted before publish, then restarted with 1-shot EIO.
+    const completeDir = await mkdtemp(path.join(os.tmpdir(), "luopian-eio-complete-"));
+    t.after(() => rm(completeDir, { recursive: true, force: true }));
+    const baseEnv = {
+      ...env,
+      LUOPIAN_DESKTOP: "1",
+      LUOPIAN_SINGLE_INSTANCE: "1",
+      LUOPIAN_TEST_FILE: server.url,
+    };
+
+    const completePrep = `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalRename = fs.rename;
+fs.rename = async (from, to) => {
+  if (path.basename(path.dirname(String(to))) === "files") {
+    process.exit(0);
+  }
+  return originalRename(from, to);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineModule)});
+const started = await engine.startJob({ url: process.env.LUOPIAN_TEST_FILE });
+console.error(started.id);
+let view = await engine.getJob(started.id);
+while (view && view.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  view = await engine.getJob(started.id);
+}
+throw new Error("Unexpected terminal status before publish: " + JSON.stringify(view));`;
+
+    const prepComplete = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", completePrep],
+      { env: { ...baseEnv, LUOPIAN_ROOT: completeDir }, timeout: 15000 },
+    );
+    const completeId = prepComplete.stderr.trim();
+    const completeTransfer = path.join(completeDir, completeId, "transfer");
+    assert.equal((await stat(path.join(completeTransfer, "transfer.part"))).size, 262144);
+    assert.ok((await stat(path.join(completeTransfer, "transfer.json"))).isFile());
+    const completeManifestPath = path.join(completeDir, completeId, ".luopian-job.json");
+    assert.equal(JSON.parse(await readFile(completeManifestPath, "utf8")).view.status, "running");
+
+    const oneShotEioRestart = (jobId, expectRetry) => `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+const originalReadFile = fs.readFile;
+let failedOnce = false;
+fs.readFile = async (target, ...rest) => {
+  if (!failedOnce && path.basename(String(target)) === "transfer.json") {
+    failedOnce = true;
+    throw Object.assign(new Error("input/output error"), { code: "EIO" });
+  }
+  return originalReadFile(target, ...rest);
+};
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineModule)});
+const firstPoll = await engine.listJobs();
+const firstView = firstPoll.find((item) => item.id === ${JSON.stringify(jobId)});
+const secondPoll = await engine.listJobs();
+const secondView = secondPoll.find((item) => item.id === ${JSON.stringify(jobId)});
+let retried = null;
+let retriedHttp = null;
+if (${JSON.stringify(expectRetry)}) {
+  retried = await engine.retryJob(${JSON.stringify(jobId)}, "en");
+  let doneView = await engine.getJob(retried.id);
+  while (doneView && (doneView.status === "queued" || doneView.status === "running")) {
+    await new Promise((r) => setTimeout(r, 25));
+    doneView = await engine.getJob(retried.id);
+  }
+  const fileRes = await engine.openJobFile(${JSON.stringify(jobId)});
+  retriedHttp = fileRes.status;
+  retried = { sameId: retried.id === ${JSON.stringify(jobId)}, status: doneView?.status };
+}
+const saveHttp = ${JSON.stringify(expectRetry)} ? retriedHttp : (await engine.openJobFile(${JSON.stringify(jobId)})).status;
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  failedOnce,
+  firstStatus: firstView?.status,
+  secondStatus: secondView?.status,
+  secondResumable: Boolean(secondView?.resumable),
+  saveHttp,
+  retried,
+}));`;
+
+    const restartComplete = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", oneShotEioRestart(completeId, false)],
+      { env: { ...baseEnv, LUOPIAN_ROOT: completeDir }, timeout: 15000 },
+    );
+    assert.deepEqual(JSON.parse(restartComplete.stdout), {
+      failedOnce: true,
+      firstStatus: "error",
+      secondStatus: "error",
+      secondResumable: false,
+      saveHttp: 404,
+      retried: null,
+    });
+    const preservedComplete = await readFile(path.join(completeTransfer, "transfer.part"));
+    assert.equal(preservedComplete.length, 262144);
+    assert.equal(createHash("sha256").update(preservedComplete).digest("hex"), expectedHash);
+    assert.ok((await stat(path.join(completeTransfer, "transfer.json"))).isFile());
+    assert.equal(JSON.parse(await readFile(completeManifestPath, "utf8")).unverified, true);
+
+    // Subcase B: half-downloaded 128 KiB with running manifest restarted under 1-shot EIO resumes from Range offset.
+    mode = "partial";
+    const partialDir = await mkdtemp(path.join(os.tmpdir(), "luopian-eio-partial-"));
+    t.after(() => rm(partialDir, { recursive: true, force: true }));
+    const partialPrep = `const engine = await import(${JSON.stringify(engineModule)});
+const started = await engine.startJob({ url: process.env.LUOPIAN_TEST_FILE });
+let view = await engine.getJob(started.id);
+while (view && view.status === "running") {
+  await new Promise((r) => setTimeout(r, 25));
+  view = await engine.getJob(started.id);
+}
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ id: started.id }));`;
+    const prepPartial = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", partialPrep],
+      { env: { ...baseEnv, LUOPIAN_ROOT: partialDir }, timeout: 15000 },
+    );
+    const partialId = JSON.parse(prepPartial.stdout).id;
+    // Simulate crash recovery state ("running") so restart inspects transfer.json directly.
+    const partialManifestPath = path.join(partialDir, partialId, ".luopian-job.json");
+    const partialManifest = JSON.parse(await readFile(partialManifestPath, "utf8"));
+    partialManifest.finishedAt = null;
+    partialManifest.view.status = "running";
+    delete partialManifest.view.resumable;
+    partialManifest.view.error = null;
+    await writeFile(partialManifestPath, JSON.stringify(partialManifest));
+
+    const restartPartial = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", oneShotEioRestart(partialId, true)],
+      { env: { ...baseEnv, LUOPIAN_ROOT: partialDir }, timeout: 15000 },
+    );
+    assert.deepEqual(JSON.parse(restartPartial.stdout), {
+      failedOnce: true,
+      firstStatus: "error",
+      secondStatus: "error",
+      secondResumable: true,
+      saveHttp: 200,
+      retried: { sameId: true, status: "done" },
+    });
+    assert.deepEqual(partialRanges, [null, "bytes=131072-"]);
+    const publishedPartial = await readFile(path.join(partialDir, partialId, "files", "bundle.bin"));
+    assert.equal(createHash("sha256").update(publishedPartial).digest("hex"), expectedHash);
+  },
+);

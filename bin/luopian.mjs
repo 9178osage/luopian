@@ -16,7 +16,7 @@ import {
 import { constants, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { parseArgs, promisify } from "node:util";
+import { parseArgs, promisify, stripVTControlCharacters } from "node:util";
 
 import { detectLang, normalizeLang, saveLang } from "../cli/locale.mjs";
 import { messages } from "../cli/messages.mjs";
@@ -24,7 +24,7 @@ import { brewPathEnv, resolveTools, toolCommand } from "../cli/tools.mjs";
 import {
   downloadDirectFile,
   FileDownloadError,
-  hasDirectCheckpoint,
+  inspectDirectCheckpoint,
 } from "../shared/direct-download.mjs";
 import { processIsAlive, waitForProcessExit } from "../shared/process-lifetime.mjs";
 import {
@@ -32,9 +32,12 @@ import {
   isOutput,
   isQuality,
   isVideoScratch,
+  LIVE_PRINT_TEMPLATE,
+  liveStateFromError,
   MAX_SHARE_TEXT,
   normalizeVideoUrl,
   outputExtension,
+  parseLiveState,
   resolveVideoUrl,
   verifyArgs,
   videoArgs,
@@ -45,9 +48,10 @@ const copy = messages(detectLang().lang);
 const exec = promisify(execFile);
 
 class CliError extends Error {
-  constructor(message, exitCode = 1) {
+  constructor(message, exitCode = 1, detail = null) {
     super(message);
     this.exitCode = exitCode;
+    this.detail = detail;
   }
 }
 
@@ -214,18 +218,33 @@ async function withInterrupt(action, recordWriter) {
   }
 }
 
-function runMediaTool(name, bin, args, env, cwd, { onProcess, checkActive }) {
+function runMediaTool(
+  name,
+  bin,
+  args,
+  env,
+  cwd,
+  { onProcess, checkActive },
+  { captureStderr = false } = {},
+) {
   checkActive();
   return new Promise((resolve, reject) => {
     const tool = toolCommand(bin, args);
     const child = spawn(tool.command, tool.args, {
       cwd,
       env,
-      stdio: ["ignore", "inherit", "inherit"],
+      stdio: ["ignore", "inherit", captureStderr ? "pipe" : "inherit"],
       detached: !windows,
       windowsHide: true,
     });
     onProcess(child);
+    let stderr = "";
+    if (captureStderr) {
+      child.stderr?.on("data", (chunk) => {
+        process.stderr.write(chunk);
+        stderr = (stderr + chunk.toString("utf8")).slice(-8192);
+      });
+    }
     let spawnError;
     child.once("error", (error) => {
       spawnError = error;
@@ -249,7 +268,13 @@ function runMediaTool(name, bin, args, env, cwd, { onProcess, checkActive }) {
       } else if (code === 0) {
         resolve();
       } else {
-        reject(new CliError(copy.exitCode(code)));
+        const detail = stderr
+          .split(/\r?\n/)
+          .map((line) => stripVTControlCharacters(line).trim())
+          .filter((line) => /^ERROR:/i.test(line))
+          .at(-1)
+          ?.replace(/^ERROR:\s*/i, "");
+        reject(new CliError(copy.exitCode(code), 1, detail ?? null));
       }
     });
   });
@@ -427,7 +452,7 @@ async function downloadFile(url, out, accelerate) {
           controls.checkActive();
           return publishFile(result, outDir);
         }, recordWriter),
-      (directory) => hasDirectCheckpoint(directory, url),
+      (directory) => inspectDirectCheckpoint(directory, url).then((state) => state !== "none"),
     );
     if (progressShown) process.stderr.write("\n");
     console.log(copy.done(saved));
@@ -478,6 +503,26 @@ async function keepVideoParts(directory) {
   return hasPart;
 }
 
+function liveCopy(state) {
+  if (state === "upcoming") return copy.upcoming;
+  if (state === "post_live") return copy.postLive;
+  return copy.live;
+}
+
+async function readLiveRejection(file) {
+  try {
+    const text = (await readFile(file, "utf8")).trim();
+    if (!text) return null;
+    for (const line of text.split(/\r?\n/)) {
+      const state = parseLiveState(line);
+      if (state) return state;
+    }
+  } catch {
+    // No live metadata was recorded.
+  }
+  return null;
+}
+
 async function download(url, quality, output, out) {
   const tools = resolveTools();
   const env = brewPathEnv();
@@ -491,6 +536,7 @@ async function download(url, quality, output, out) {
 
   const temp = await mkdtemp(path.join(tmpdir(), "luopian-cli-"));
   const record = path.join(temp, "result");
+  const liveRecord = path.join(temp, "live");
   try {
     const saved = await withStaging(
       outDir,
@@ -499,25 +545,51 @@ async function download(url, quality, output, out) {
         withInterrupt(async (controls) => {
           // A previous run can leave an unfinished conversion under its final name.
           await keepVideoParts(directory);
-          await runMediaTool(
-            "yt-dlp",
-            tools.ytdlp,
-            [
-              ...videoArgs({ url, quality, output, ffmpeg: tools.ffmpeg, nodeBin: tools.nodeBin }),
-              "--continue",
-              "--output",
-              videoFilename(output, quality),
-              "--print-to-file",
-              "after_move:%(filepath)j",
-              record.replaceAll("%", "%%"),
-              "--",
-              url,
-            ],
-            env,
-            directory,
-            controls,
-          );
-          const file = await completedFile(record, directory, output);
+          try {
+            await runMediaTool(
+              "yt-dlp",
+              tools.ytdlp,
+              [
+                ...videoArgs({
+                  url,
+                  quality,
+                  output,
+                  ffmpeg: tools.ffmpeg,
+                  nodeBin: tools.nodeBin,
+                }),
+                "--continue",
+                "--output",
+                videoFilename(output, quality),
+                "--print-to-file",
+                "after_move:%(filepath)j",
+                record.replaceAll("%", "%%"),
+                "--print-to-file",
+                `pre_process:${LIVE_PRINT_TEMPLATE}`,
+                liveRecord.replaceAll("%", "%%"),
+                "--",
+                url,
+              ],
+              env,
+              directory,
+              controls,
+              { captureStderr: true },
+            );
+          } catch (error) {
+            controls.checkActive();
+            const live =
+              (await readLiveRejection(liveRecord)) ??
+              liveStateFromError(error instanceof CliError ? error.detail : null);
+            if (live) throw new CliError(liveCopy(live));
+            throw error;
+          }
+          let file;
+          try {
+            file = await completedFile(record, directory, output);
+          } catch (error) {
+            const live = await readLiveRejection(liveRecord);
+            if (live) throw new CliError(liveCopy(live));
+            throw error;
+          }
           try {
             await runMediaTool(
               "ffmpeg",

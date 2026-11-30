@@ -1,7 +1,15 @@
 import { spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
 
-import { normalizeVideoUrl, resolveVideoUrl, videoArgs } from "../../../shared/video.mjs";
+import {
+  LIVE_PRINT_TEMPLATE,
+  liveStateFromError,
+  normalizeVideoUrl,
+  parseLiveState,
+  resolveVideoUrl,
+  videoArgs,
+  type LiveRejection,
+} from "../../../shared/video.mjs";
 import type { Locale } from "../i18n.ts";
 import { DownloadError, getTools, stopProcess } from "./engine.server.ts";
 import { downloadMessages } from "./messages.ts";
@@ -102,9 +110,17 @@ function runProbe(command: string, args: string[], env: NodeJS.ProcessEnv, signa
   });
 }
 
+function liveMessage(state: LiveRejection, messages: ReturnType<typeof downloadMessages>) {
+  if (state === "upcoming") return messages.upcoming;
+  if (state === "post_live") return messages.postLive;
+  return messages.live;
+}
+
 // The same categories as a failed download, so the preview names the actual problem.
 function explainProbeFailure(detail: string | null, locale: Locale) {
   const messages = downloadMessages(locale);
+  const live = liveStateFromError(detail);
+  if (live) return liveMessage(live, messages);
   if (!detail) return descriptions[locale].failed;
   if (/sign[ -]?in|log[ -]?in|confirm you.re not a bot/i.test(detail)) return messages.restricted;
   if (/unavailable|private video|removed/i.test(detail)) return messages.unavailable;
@@ -217,6 +233,8 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
           "--extractor-retries",
           "0",
           "--print",
+          `pre_process:${LIVE_PRINT_TEMPLATE}`,
+          "--print",
           "%(.{title,thumbnail,duration,height,vcodec,playlist_index})j",
           "--print",
           "%(formats.:.{height,vcodec,protocol})j",
@@ -228,9 +246,15 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
       ),
       bilibili ? bilibiliParts(url, signal) : Promise.resolve([]),
     ]);
-    const lines = stdout.trim().split(/\r?\n/);
-    if (lines.length !== 2) throw new DownloadError(text.failed, 502);
-    const [metadata, formats] = lines.map((line) => JSON.parse(line)) as [Metadata | null, unknown];
+    const lines = stdout.trim() ? stdout.trim().split(/\r?\n/) : [];
+    const live = lines.length >= 1 ? parseLiveState(lines[0]) : null;
+    if (live) throw new DownloadError(liveMessage(live, messages), 422);
+    if (lines.length !== 3) throw new DownloadError(text.failed, 502);
+    const [, metaLine, formatsLine] = lines;
+    const [metadata, formats] = [metaLine, formatsLine].map((line) => JSON.parse(line)) as [
+      Metadata | null,
+      unknown,
+    ];
     if (
       !metadata ||
       typeof metadata.title !== "string" ||
@@ -277,6 +301,8 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
       throw new DownloadError(text.missing, 503);
     }
     if (error instanceof ProbeFailure) {
+      const live = liveStateFromError(error.detail);
+      if (live) throw new DownloadError(liveMessage(live, messages), 422);
       throw new DownloadError(explainProbeFailure(error.detail, locale), 502);
     }
     throw new DownloadError(text.failed, 502);

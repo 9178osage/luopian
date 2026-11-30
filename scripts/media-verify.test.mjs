@@ -1,15 +1,24 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
 import { resolveTools } from "../cli/tools.mjs";
-import { verifyArgs } from "../shared/video.mjs";
+import {
+  classifyVerifyFailure,
+  isVideoScratch,
+  LIVE_MATCH_FILTER,
+  LIVE_PRINT_TEMPLATE,
+  parseLiveState,
+  verifyArgs,
+} from "../shared/video.mjs";
 
-const { ffmpeg } = resolveTools();
+const { ffmpeg, ytdlp } = resolveTools();
 const ffmpegMissing = spawnSync(ffmpeg, ["-version"]).status !== 0;
+const ytdlpMissing =
+  spawnSync(ytdlp, ["--ignore-config", "--no-plugin-dirs", "--version"]).status !== 0;
 
 function run(args) {
   return spawnSync(ffmpeg, args, { encoding: "utf8", timeout: 20000 });
@@ -38,9 +47,90 @@ test(
     assert.equal(run(verifyArgs(withAudio, "mp4")).status, 0);
     assert.notEqual(run(verifyArgs(video, "mp3")).status, 0);
 
+    // An unmerged format stream also passes FFmpeg, so recovery relies on scratch naming.
+    const stream = path.join(directory, "clip [id].f137.mp4");
+    await copyFile(video, stream);
+    assert.equal(run(verifyArgs(stream, "mp4")).status, 0);
+    assert.equal(isVideoScratch(path.basename(stream)), true);
+
     const bytes = await readFile(withAudio);
     const truncated = path.join(directory, "truncated.mp4");
     await writeFile(truncated, bytes.subarray(0, Math.floor(bytes.length / 2)));
-    assert.notEqual(run(verifyArgs(truncated, "mp4")).status, 0);
+    const truncatedResult = run(verifyArgs(truncated, "mp4"));
+    assert.notEqual(truncatedResult.status, 0);
+    assert.equal(classifyVerifyFailure(truncatedResult.stderr), "corrupt");
+
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const unreadable = path.join(directory, "unreadable.mp4");
+      await copyFile(withAudio, unreadable);
+      await chmod(unreadable, 0o000);
+      t.after(() => chmod(unreadable, 0o600).catch(() => undefined));
+      const permissionResult = run(verifyArgs(unreadable, "mp4"));
+      assert.notEqual(permissionResult.status, 0);
+      assert.equal(classifyVerifyFailure(permissionResult.stderr), "unavailable");
+    }
+
+    // An MP3 cut on a frame boundary passes raw decoding, so atomic publish is required.
+    const fullMp3 = path.join(directory, "full.mp3");
+    if (run(["-v", "error", "-y", ...tone, "-c:a", "libmp3lame", fullMp3]).status === 0) {
+      const mp3Bytes = await readFile(fullMp3);
+      const truncatedMp3 = path.join(directory, "truncated.mp3");
+      await writeFile(truncatedMp3, mp3Bytes.subarray(0, Math.floor(mp3Bytes.length / 2)));
+      assert.equal(run(verifyArgs(truncatedMp3, "mp3")).status, 0);
+    }
+  },
+);
+
+test(
+  "yt-dlp filters live, upcoming and post-live streams while keeping replays and entries without live fields",
+  { skip: ytdlpMissing ? "yt-dlp is not installed" : false },
+  async (t) => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-live-filter-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const cases = [
+      ["live", { is_live: true, live_status: "is_live" }, "live"],
+      ["live-flag-only", { is_live: true }, "live"],
+      ["upcoming", { is_live: false, live_status: "is_upcoming" }, "upcoming"],
+      ["post-live", { is_live: false, live_status: "post_live" }, "post_live"],
+      ["was-live", { is_live: false, live_status: "was_live" }, null],
+      ["not-live", { is_live: false, live_status: "not_live" }, null],
+      ["missing-live-fields", {}, null],
+    ];
+    for (const [name, fields, expectedState] of cases) {
+      const infoPath = path.join(directory, `${name}.info.json`);
+      await writeFile(
+        infoPath,
+        JSON.stringify({
+          id: name,
+          title: name,
+          ext: "mp4",
+          url: "https://example.com/video.mp4",
+          ...fields,
+        }),
+      );
+      const result = spawnSync(
+        ytdlp,
+        [
+          "--ignore-config",
+          "--no-plugin-dirs",
+          "--simulate",
+          "--match-filter",
+          LIVE_MATCH_FILTER,
+          "--print",
+          `pre_process:luopian-live:${LIVE_PRINT_TEMPLATE}`,
+          "--print",
+          "video:passed:%(id)s",
+          "--load-info-json",
+          infoPath,
+        ],
+        { encoding: "utf8", timeout: 15000 },
+      );
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+      const lines = result.stdout.trim().split(/\r?\n/).filter(Boolean);
+      const liveLine = lines.find((line) => line.startsWith("luopian-live:"));
+      assert.ok(liveLine, `${name}: missing pre_process line in ${result.stdout}`);
+      assert.equal(parseLiveState(liveLine.slice("luopian-live:".length)), expectedState, name);
+      assert.equal(lines.includes(`passed:${name}`), expectedState === null, name);
+    }
   },
 );
