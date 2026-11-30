@@ -46,6 +46,17 @@ import {
 } from "../../../shared/video.mjs";
 import { parseLocale, type Locale } from "../i18n.ts";
 import { downloadMessages } from "./messages.ts";
+import {
+  applyProgressPatch,
+  createProgressTracker,
+  DOWNLOAD_PROGRESS_TEMPLATE,
+  JOB_STAGES,
+  POSTPROCESS_PREFIX,
+  POSTPROCESS_PROGRESS_TEMPLATE,
+  PROGRESS_PREFIX,
+  TRACKS_PREFIX,
+  TRACKS_PRINT_TEMPLATE,
+} from "./progress.ts";
 import { JOB_ID, jobJson } from "./request-guard.ts";
 import type { EngineInfo, FileDownloader, JobView } from "./types.ts";
 
@@ -75,7 +86,6 @@ const keepFor = 3 * 60 * 60 * 1000;
 const queueLimit = 100;
 const keepCount = queueLimit;
 const outputPrefix = "luopian-file:";
-const progressPrefix = "luopian-progress:";
 const livePrefix = "luopian-live:";
 const exec = promisify(execFile);
 
@@ -122,6 +132,7 @@ type Job = SavedJob & {
   toolError: string | null;
   liveState: LiveRejection | null;
   diskWriteFailed: boolean;
+  progress: ReturnType<typeof createProgressTracker>;
 };
 
 type Store = {
@@ -266,6 +277,7 @@ function createJob(saved: SavedJob, dir: string): Job {
     toolError: null,
     liveState: null,
     diskWriteFailed: false,
+    progress: createProgressTracker(),
   };
 }
 
@@ -286,6 +298,8 @@ function terminalView(
     error,
   };
   delete view.resumable;
+  delete view.stage;
+  delete view.track;
   return view;
 }
 
@@ -351,6 +365,15 @@ const isText = (value: unknown): value is string => typeof value === "string";
 function validViewFields(view: JobView) {
   return (
     ["queued", "running", "canceling", "done", "error", "canceled"].includes(view.status) &&
+    (view.stage === undefined || JOB_STAGES.includes(view.stage)) &&
+    (view.track === undefined ||
+      (typeof view.track === "object" &&
+        view.track !== null &&
+        Number.isSafeInteger(view.track.total) &&
+        view.track.total >= 2 &&
+        Number.isSafeInteger(view.track.current) &&
+        view.track.current >= 1 &&
+        view.track.current <= view.track.total)) &&
     nullable(
       view.percent,
       (value): value is number => typeof value === "number" && value >= 0 && value <= 100,
@@ -1192,19 +1215,19 @@ function recordLine(job: Job, line: string, stdout: boolean) {
     }
     return;
   }
-  if (job.view.status === "running" && line.startsWith(progressPrefix)) {
-    const [rawPercent, rawSpeed, rawEta] = line.slice(progressPrefix.length).split("|");
-    const percent = Number.parseFloat(rawPercent ?? "");
-    const display = (value?: string) =>
-      value?.trim() && !/^(NA|Unknown)$/i.test(value.trim()) ? value.trim().slice(0, 24) : null;
-    job.view = {
-      ...job.view,
-      percent: Number.isFinite(percent)
-        ? Math.max(job.view.percent ?? 0, Math.min(99, percent))
-        : job.view.percent,
-      speed: display(rawSpeed),
-      eta: display(rawEta),
-    };
+  if (job.view.status === "running" && stdout && line.startsWith(TRACKS_PREFIX)) {
+    const patch = job.progress.setTracks(line.slice(TRACKS_PREFIX.length));
+    if (patch) job.view = applyProgressPatch(job.view, patch);
+    return;
+  }
+  if (job.view.status === "running" && line.startsWith(PROGRESS_PREFIX)) {
+    const patch = job.progress.onDownloadLine(line.slice(PROGRESS_PREFIX.length), job.view.percent);
+    if (patch) job.view = applyProgressPatch(job.view, patch);
+    return;
+  }
+  if (job.view.status === "running" && line.startsWith(POSTPROCESS_PREFIX)) {
+    const patch = job.progress.onPostprocessLine(line.slice(POSTPROCESS_PREFIX.length));
+    if (patch) job.view = applyProgressPatch(job.view, patch);
     return;
   }
   const detail = stripVTControlCharacters(line).trim();
@@ -1480,9 +1503,13 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
       "--no-simulate",
       "--progress",
       "--progress-template",
-      `download:${progressPrefix}%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s`,
+      `download:${PROGRESS_PREFIX}${DOWNLOAD_PROGRESS_TEMPLATE}`,
+      "--progress-template",
+      `postprocess:${POSTPROCESS_PREFIX}${POSTPROCESS_PROGRESS_TEMPLATE}`,
       "--print",
       `pre_process:${livePrefix}${LIVE_PRINT_TEMPLATE}`,
+      "--print",
+      `before_dl:${TRACKS_PREFIX}${TRACKS_PRINT_TEMPLATE}`,
       "--print",
       `after_move:${outputPrefix}%(filepath)j`,
       "-P",
@@ -1597,6 +1624,15 @@ async function verifyOutput(
     isVideoScratch(filename)
   )
     return "valid";
+  if (job.view.status === "running") {
+    job.view = applyProgressPatch(job.view, {
+      stage: "verifying",
+      track: undefined,
+      percent: null,
+      speed: null,
+      eta: null,
+    });
+  }
   const before = await measureStagedFile(output);
   if (job.stopReason) return "invalid";
   if (before.kind === "invalid") {

@@ -50,8 +50,15 @@ export function DownloadRow({
   const videoId = videoUrl.searchParams.get("v") ?? videoUrl.pathname.split("/").at(-1) ?? "";
   const part = job.file ? null : videoUrl.searchParams.get("p");
   const title = job.filename ?? (job.file ? fileLabel(videoUrl) : text.videoId(videoId));
+  const stageLabel =
+    job.status === "running" && job.stage
+      ? job.track && (job.stage === "downloading" || job.stage === "video" || job.stage === "audio")
+        ? `${text.stages[job.stage]} (${job.track.current}/${job.track.total})`
+        : text.stages[job.stage]
+      : null;
+  const statusLabel = stageLabel ?? text.status[job.status];
   const stats = [
-    job.percent == null ? null : `${Math.floor(job.percent)}%`,
+    job.percent == null ? stageLabel : `${Math.floor(job.percent)}%`,
     job.speed,
     job.eta && text.eta(job.eta),
   ]
@@ -75,7 +82,7 @@ export function DownloadRow({
                 job.status === "error" && "text-danger",
               )}
             >
-              {text.status[job.status]}
+              {statusLabel}
             </span>
             {job.file && ` · ${text.file}`}
             {part && ` · P${part}`}
@@ -119,11 +126,11 @@ export function DownloadRow({
           <div
             className="h-1 overflow-hidden rounded-full bg-subtle"
             role="progressbar"
-            aria-label={`${text.status[job.status]} · ${title}`}
+            aria-label={`${statusLabel} · ${title}`}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={job.percent == null ? undefined : Math.floor(job.percent)}
-            aria-valuetext={stats || text.status[job.status]}
+            aria-valuetext={stats || statusLabel}
           >
             <div
               className={cn("h-full bg-accent", job.percent == null && "indet-bar")}

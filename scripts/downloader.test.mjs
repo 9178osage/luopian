@@ -3626,3 +3626,266 @@ console.log(JSON.stringify({ status: found?.status, http }));`;
     assert.equal(await readFile(restartStaged, "utf8"), "synthet");
   },
 );
+
+portable(
+  "multi-track video+audio reports second track, merge, and verify stages before reaching 100%",
+  async () => {
+    const runScenario = async (knownSizes) => {
+      const directory = await mkdtemp(path.join(temp, "multitrack-"));
+      const stateDir = path.join(directory, "gates");
+      const rootDir = path.join(directory, "jobs");
+      await mkdir(stateDir, { recursive: true });
+      await mkdir(rootDir, { recursive: true });
+
+      const toolPath = path.join(directory, "multitrack-tool.mjs");
+      const toolSource = `import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+const stateDir = ${JSON.stringify(stateDir)};
+const knownSizes = ${JSON.stringify(knownSizes)};
+const waitGate = async (name) => {
+  await writeFile(path.join(stateDir, name + ".entered"), "1");
+  while (!existsSync(path.join(stateDir, name + ".release"))) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+};
+
+if (args.length === 1) {
+  console.log("2026.11.14");
+  process.exit(0);
+}
+if (args[0] === "-nostdin") {
+  await waitGate("verify");
+  process.exit(0);
+}
+
+const dir = args[args.indexOf("-P") + 1];
+const output = path.join(dir, "片段 [" + ${JSON.stringify(good)} + "].mp4");
+const tracks = knownSizes
+  ? [
+      { format_id: "137", vcodec: "avc1", acodec: "none", filesize: 800, filesize_approx: null },
+      { format_id: "140", vcodec: "none", acodec: "mp4a", filesize: 200, filesize_approx: null },
+    ]
+  : [
+      { format_id: "137", vcodec: "avc1", acodec: "none", filesize: null, filesize_approx: 800 },
+      { format_id: "140", vcodec: "none", acodec: "mp4a", filesize: null, filesize_approx: 200 },
+    ];
+console.log("luopian-tracks:" + JSON.stringify(tracks));
+console.log(
+  knownSizes
+    ? "luopian-progress:50.0%|4 MiB/s|00:01|downloading|137|avc1|none|400|800|NA"
+    : "luopian-progress:~50.0%|Unknown B/s|Unknown|downloading|137|avc1|none|400|NA|800"
+);
+await waitGate("track1");
+console.log(
+  knownSizes
+    ? "luopian-progress:100%|4 MiB/s|NA|finished|137|avc1|none|800|800|NA"
+    : "luopian-progress:100%|4 MiB/s|NA|finished|137|avc1|none|NA|NA|800"
+);
+console.log(
+  knownSizes
+    ? "luopian-progress:50.0%|2 MiB/s|00:01|downloading|140|none|mp4a|100|200|NA"
+    : "luopian-progress:~50.0%|1 MiB/s|00:01|downloading|140|none|mp4a|100|NA|200"
+);
+await waitGate("track2");
+console.log(
+  knownSizes
+    ? "luopian-progress:100%|2 MiB/s|NA|finished|140|none|mp4a|200|200|NA"
+    : "luopian-progress:100%|2 MiB/s|NA|finished|140|none|mp4a|NA|NA|200"
+);
+console.log("luopian-postprocess:started|Merger");
+await writeFile(output, "synthetic merged mp4");
+await waitGate("merge");
+console.log("luopian-postprocess:finished|Merger");
+console.log("luopian-file:" + JSON.stringify(output));
+`;
+      await writeFile(toolPath, toolSource, { mode: 0o700 });
+
+      const script = `import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+
+const engine = await import(${JSON.stringify(engineUrl)});
+const stateDir = ${JSON.stringify(stateDir)};
+const waitFile = async (file) => {
+  while (!existsSync(path.join(stateDir, file))) {
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+};
+const advance = async (name) => {
+  await writeFile(path.join(stateDir, name + ".release"), "1");
+};
+
+const started = await engine.startJob(${JSON.stringify(input(good))});
+await waitFile("track1.entered");
+const atTrack1 = await engine.getJob(started.id);
+await advance("track1");
+
+await waitFile("track2.entered");
+const atTrack2 = await engine.getJob(started.id);
+await advance("track2");
+
+await waitFile("merge.entered");
+const atMerge = await engine.getJob(started.id);
+await advance("merge");
+
+await waitFile("verify.entered");
+const atVerify = await engine.getJob(started.id);
+await advance("verify");
+
+let atDone = await engine.getJob(started.id);
+while (atDone && atDone.status === "running") {
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  atDone = await engine.getJob(started.id);
+}
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ atTrack1, atTrack2, atMerge, atVerify, atDone }));`;
+
+      const { stdout } = await exec(
+        process.execPath,
+        ["--experimental-strip-types", "--input-type=module", "-e", script],
+        {
+          env: {
+            ...process.env,
+            LUOPIAN_ROOT: rootDir,
+            LUOPIAN_YTDLP: toolPath,
+            LUOPIAN_FFMPEG: toolPath,
+          },
+          timeout: 15000,
+        },
+      );
+      return JSON.parse(stdout);
+    };
+
+    const exact = await runScenario(true);
+    assert.equal(exact.atTrack1.status, "running");
+    assert.equal(exact.atTrack1.stage, "video");
+    assert.deepEqual(exact.atTrack1.track, { current: 1, total: 2 });
+    assert.equal(exact.atTrack1.percent, 40);
+
+    assert.equal(exact.atTrack2.status, "running");
+    assert.equal(exact.atTrack2.stage, "audio");
+    assert.deepEqual(exact.atTrack2.track, { current: 2, total: 2 });
+    assert.equal(exact.atTrack2.percent, 90);
+
+    assert.equal(exact.atMerge.status, "running");
+    assert.equal(exact.atMerge.stage, "merging");
+    assert.equal(exact.atMerge.track, undefined);
+    assert.equal(exact.atMerge.percent, null);
+
+    assert.equal(exact.atVerify.status, "running");
+    assert.equal(exact.atVerify.stage, "verifying");
+    assert.equal(exact.atVerify.track, undefined);
+    assert.equal(exact.atVerify.percent, null);
+
+    assert.equal(exact.atDone.status, "done");
+    assert.equal(exact.atDone.percent, 100);
+    assert.equal(exact.atDone.stage, undefined);
+    assert.equal(exact.atDone.track, undefined);
+
+    const unknown = await runScenario(false);
+    assert.equal(unknown.atTrack1.stage, "video");
+    assert.deepEqual(unknown.atTrack1.track, { current: 1, total: 2 });
+    assert.equal(unknown.atTrack1.percent, null);
+
+    assert.equal(unknown.atTrack2.stage, "audio");
+    assert.deepEqual(unknown.atTrack2.track, { current: 2, total: 2 });
+    assert.equal(unknown.atTrack2.percent, null);
+
+    assert.equal(unknown.atMerge.stage, "merging");
+    assert.equal(unknown.atMerge.percent, null);
+
+    assert.equal(unknown.atVerify.stage, "verifying");
+    assert.equal(unknown.atVerify.percent, null);
+
+    assert.equal(unknown.atDone.status, "done");
+    assert.equal(unknown.atDone.percent, 100);
+  },
+);
+
+portable(
+  "restoring accepts valid stage/track manifests and skips malformed stage/track values",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-stage-"));
+    const now = Date.now();
+    const validWithStage = randomUUID();
+    const abandonedWithStage = randomUUID();
+    const damaged = {
+      [randomUUID()]: { stage: "unknown" },
+      [randomUUID()]: { track: { current: 2, total: 1 } },
+      [randomUUID()]: { track: { current: 1, total: 1 } },
+      [randomUUID()]: { track: "1/2" },
+    };
+    for (const [id, fields] of [
+      [validWithStage, { stage: "audio", track: { current: 2, total: 2 } }],
+      ...Object.entries(damaged),
+    ]) {
+      await saveManifest(directory, id, {
+        schema: 1,
+        ownerPid: process.pid,
+        locale: "en",
+        finishedAt: now,
+        view: {
+          ...input(good),
+          id,
+          status: "error",
+          percent: null,
+          speed: null,
+          eta: null,
+          filename: null,
+          bytes: null,
+          error: "Failed",
+          startedAt: now - 1000,
+          ...fields,
+        },
+      });
+    }
+    await saveManifest(directory, abandonedWithStage, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: null,
+      view: {
+        ...input(good),
+        id: abandonedWithStage,
+        status: "running",
+        stage: "audio",
+        track: { current: 2, total: 2 },
+        percent: null,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: null,
+        startedAt: now - 1000,
+      },
+    });
+    const { stdout } = await exec(
+      process.execPath,
+      [
+        "--experimental-strip-types",
+        "--input-type=module",
+        "-e",
+        `const { listJobs } = await import(${JSON.stringify(engineUrl)}); console.log(JSON.stringify(await listJobs()));`,
+      ],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const loaded = JSON.parse(stdout);
+    assert.deepEqual(
+      loaded.map((job) => job.id).sort(),
+      [validWithStage, abandonedWithStage].sort(),
+    );
+    const restored = loaded.find((job) => job.id === validWithStage);
+    assert.equal(restored.stage, "audio");
+    assert.deepEqual(restored.track, { current: 2, total: 2 });
+    const recovered = loaded.find((job) => job.id === abandonedWithStage);
+    assert.equal(recovered.status, "error");
+    assert.equal(recovered.stage, undefined);
+    assert.equal(recovered.track, undefined);
+  },
+);
