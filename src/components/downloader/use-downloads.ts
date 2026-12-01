@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { JobView } from "@/lib/downloader/types";
 import type { Locale } from "@/lib/i18n";
+import { abortSignalTimeout, anyAbortSignal } from "@/lib/abort-signal";
 import {
   createPollGate,
   isActive,
@@ -60,11 +61,7 @@ export function useDownloads(locale: Locale) {
       currentPoll.current?.abort();
       const controller = new AbortController();
       currentPoll.current = controller;
-      const signal = AbortSignal.any([
-        lifetime.signal,
-        controller.signal,
-        AbortSignal.timeout(8000),
-      ]);
+      const signal = anyAbortSignal([lifetime.signal, controller.signal, abortSignalTimeout(8000)]);
       let delayRetry = retryDelay;
       let nextJobs: JobView[] = [];
       let pendingSync = false;

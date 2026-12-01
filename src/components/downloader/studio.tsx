@@ -13,6 +13,7 @@ import {
 import { LanguageToggle } from "@/components/language-toggle";
 import { useLocale } from "@/components/locale-provider";
 import { Button } from "@/components/ui/button";
+import { abortSignalTimeout, anyAbortSignal } from "@/lib/abort-signal";
 import { cn } from "@/lib/cn";
 import type { EngineInfo, JobView } from "@/lib/downloader/types";
 import { copy } from "@/lib/i18n";
@@ -150,7 +151,7 @@ export function Studio() {
 
   useEffect(() => {
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
+    const signal = anyAbortSignal([controller.signal, abortSignalTimeout(8000)]);
     void fetch(engineRevision ? "/api/engine?refresh=1" : "/api/engine", {
       cache: "no-store",
       signal,
@@ -227,7 +228,7 @@ export function Studio() {
           accelerate: hasFiles && aria2Available && accelerate,
           lang: locale,
         }),
-        signal: AbortSignal.timeout(12000),
+        signal: abortSignalTimeout(12000),
       });
       refresh(await responseJson<JobView[]>(response, text.cantStart));
       if (editRevision.current === submittedRevision) changeSource("");
@@ -255,9 +256,9 @@ export function Studio() {
               method: "POST",
               headers: { "content-type": "application/json" },
               body: JSON.stringify({ lang: locale }),
-              signal: AbortSignal.timeout(12000),
+              signal: abortSignalTimeout(12000),
             }
-          : { method: "DELETE", signal: AbortSignal.timeout(8000) },
+          : { method: "DELETE", signal: abortSignalTimeout(8000) },
       );
       refresh([await responseJson<JobView>(response, fallback)]);
     } catch (cause) {

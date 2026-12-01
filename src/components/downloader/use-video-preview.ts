@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { abortSignalTimeout, anyAbortSignal } from "@/lib/abort-signal";
 import type { VideoPreview } from "@/lib/downloader/probe.server";
 import { copy, type Locale } from "@/lib/i18n";
 
@@ -40,7 +41,7 @@ export function useVideoPreview(locale: Locale) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url, lang: locale }),
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
+        signal: anyAbortSignal([controller.signal, abortSignalTimeout(30_000)]),
       });
       if (!response.ok) {
         const data = (await response.json().catch(() => null)) as { error?: unknown } | null;
