@@ -2888,13 +2888,13 @@ portable(
   "first FFmpeg verification hitting temporary Permission denied preserves output and publishes after permissions are restored",
   async (t) => {
     mockDisk(t, async () => ampleDisk);
-    const usePosixChmod = !windows && process.getuid?.() !== 0;
+    const usePosixChmod =
+      process.env.LUOPIAN_TEST_PERMISSION_MARKER !== "1" && !windows && process.getuid?.() !== 0;
     const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
     const stagedName = `片段 [${good}].mp4`;
     const originalLstat = fs.lstat;
     const originalChmod = fs.chmod;
     const originalWriteFile = fs.writeFile;
-    let targetId = "";
     let lockedOnce = false;
     let lockedPath = "";
     t.after(async () => {
@@ -2905,15 +2905,15 @@ portable(
       const stats = await originalLstat(target, ...rest);
       if (
         !lockedOnce &&
-        targetId &&
-        path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName) &&
+        path.basename(String(target)) === stagedName &&
+        path.basename(path.dirname(String(target))) === "transfer" &&
         stats.isFile() &&
         stats.size > 0
       ) {
         lockedOnce = true;
         lockedPath = String(target);
         if (usePosixChmod) await originalChmod(lockedPath, 0o000);
-        else await originalWriteFile(lockedPath, "no-perm video");
+        else await originalWriteFile(lockedPath, "no-perm video!!");
       }
       return stats;
     });
@@ -2925,7 +2925,6 @@ portable(
 
     // Subcase A: in-service recovery once read permission is restored.
     const started = await engine.startJob(input(good));
-    targetId = started.id;
     const failed = await waitFor(started, (item) => item.status === "error");
     assert.equal(lockedOnce, true);
     assert.doesNotMatch(failed.error, /complete file/i);
@@ -2968,27 +2967,25 @@ const usePosixChmod = ${JSON.stringify(usePosixChmod)};
 const originalLstat = fs.lstat;
 const originalChmod = fs.chmod;
 const originalWriteFile = fs.writeFile;
-let targetId = "";
 let lockedOnce = false;
 fs.lstat = async (target, ...rest) => {
   const stats = await originalLstat(target, ...rest);
   if (
     !lockedOnce &&
-    targetId &&
-    path.resolve(String(target)) === path.join(${JSON.stringify(directory)}, targetId, "transfer", ${JSON.stringify(stagedName)}) &&
+    path.basename(String(target)) === ${JSON.stringify(stagedName)} &&
+    path.basename(path.dirname(String(target))) === "transfer" &&
     stats.isFile() &&
     stats.size > 0
   ) {
     lockedOnce = true;
     if (usePosixChmod) await originalChmod(target, 0o000);
-    else await originalWriteFile(target, "no-perm video");
+    else await originalWriteFile(target, "no-perm video!!");
   }
   return stats;
 };
 syncBuiltinESMExports();
 const engine = await import(${JSON.stringify(engineUrl)});
 const started = await engine.startJob(${JSON.stringify(input(good))});
-targetId = started.id;
 let view = await engine.getJob(started.id);
 while (view && view.status === "running") {
   await new Promise((r) => setTimeout(r, 25));
@@ -3250,7 +3247,8 @@ portable(
   "re-verified output whose final manifest write hits EACCES stays savable in-service and across restart, and legacy ready.verify without bytes preserves files/",
   async (t) => {
     const directory = await mkdtemp(path.join(temp, "reverify-eacces-restart-"));
-    const usePosixChmod = !windows && process.getuid?.() !== 0;
+    const usePosixChmod =
+      process.env.LUOPIAN_TEST_PERMISSION_MARKER !== "1" && !windows && process.getuid?.() !== 0;
     const expectedHash = createHash("sha256").update("synthetic video").digest("hex");
     const stagedName = `片段 [${good}].mp4`;
     let lockedJobDir = "";
@@ -3283,15 +3281,15 @@ fs.lstat = async (target, ...rest) => {
   const stats = await originalLstat(target, ...rest);
   if (
     !lockedOnce &&
-    targetId &&
-    path.resolve(String(target)) === path.join(rootDir, targetId, "transfer", stagedName) &&
+    path.basename(String(target)) === stagedName &&
+    path.basename(path.dirname(String(target))) === "transfer" &&
     stats.isFile() &&
     stats.size > 0
   ) {
     lockedOnce = true;
     lockedPath = String(target);
     if (usePosixChmod) await originalChmod(lockedPath, 0o000);
-    else await originalWriteFile(lockedPath, "no-perm video");
+    else await originalWriteFile(lockedPath, "no-perm video!!");
   }
   return stats;
 };
