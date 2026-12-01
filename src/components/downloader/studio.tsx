@@ -82,7 +82,7 @@ function RadioChoices<Option extends string>({
 }
 
 export function Studio() {
-  const { locale } = useLocale();
+  const { locale, unsavedLocale, retrySave } = useLocale();
   const text = copy(locale);
   const [source, setSource] = useState("");
   const [previewTarget, setPreviewTarget] = useState("");
@@ -281,6 +281,21 @@ export function Studio() {
         </div>
         <LanguageToggle />
       </header>
+      {unsavedLocale && (
+        <p
+          role="status"
+          className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-sm border border-line px-3 py-2 text-sm text-muted"
+        >
+          {text.preferenceUnsaved}
+          <button
+            type="button"
+            className="min-h-9 text-accent underline focus-visible:outline-2 focus-visible:outline-accent"
+            onClick={retrySave}
+          >
+            {text.retry}
+          </button>
+        </p>
+      )}
 
       <section className="mt-8 sm:mt-13" aria-labelledby="download-heading">
         <h1

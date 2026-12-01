@@ -3,12 +3,15 @@ import { useEffect, useRef, useState } from "react";
 import type { JobView } from "@/lib/downloader/types";
 import type { Locale } from "@/lib/i18n";
 import {
+  createPollGate,
   isActive,
   nextPollDelay,
   OFFLINE_RETRY_MAX_MS,
   OFFLINE_RETRY_MIN_MS,
+  readExpiresIn,
   shouldRefreshOnFocus,
 } from "./poll-policy";
+import { desktopWindowBridge, isPageHidden } from "./window-visibility";
 
 export { isActive };
 
@@ -35,6 +38,8 @@ export function useDownloads(locale: Locale) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let retryDelay = OFFLINE_RETRY_MIN_MS;
     let lastFreshAt = 0;
+    const bridge = desktopWindowBridge();
+    const hidden = () => isPageHidden(document, bridge);
 
     function clearTimer() {
       if (timer !== undefined) {
@@ -43,7 +48,13 @@ export function useDownloads(locale: Locale) {
       }
     }
 
-    async function poll(passive: boolean) {
+    const gate = createPollGate({ isHidden: hidden, start: (passive) => void fetchJobs(passive) });
+    // Every request, including a locale change or a timer, waits while hidden.
+    const poll = (passive: boolean) => {
+      if (!lifetime.signal.aborted) gate.request(passive);
+    };
+
+    async function fetchJobs(passive: boolean) {
       if (lifetime.signal.aborted) return;
       clearTimer();
       currentPoll.current?.abort();
@@ -57,18 +68,20 @@ export function useDownloads(locale: Locale) {
       let delayRetry = retryDelay;
       let nextJobs: JobView[] = [];
       let pendingSync = false;
+      let expiresIn: number | null = null;
       let offline = false;
       const query = passive ? `lang=${locale}&poll=1` : `lang=${locale}`;
       try {
         const response = await fetch(`/api/jobs?${query}`, { cache: "no-store", signal });
         if (!response.ok) throw new Error(String(response.status));
         pendingSync = response.headers.get("x-luopian-pending-sync") === "1";
+        expiresIn = readExpiresIn(response.headers);
         nextJobs = await response.json();
         if (signal.aborted) return;
         setJobs(orderJobs(nextJobs));
         setConnection("ready");
         retryDelay = OFFLINE_RETRY_MIN_MS;
-        if (!passive) lastFreshAt = Date.now();
+        if (!passive) lastFreshAt = performance.now();
       } catch {
         if (lifetime.signal.aborted || controller.signal.aborted) return;
         offline = true;
@@ -80,52 +93,66 @@ export function useDownloads(locale: Locale) {
       }
       if (lifetime.signal.aborted || controller.signal.aborted) return;
       const delay = nextPollDelay({
-        hidden: document.visibilityState === "hidden",
+        hidden: hidden(),
         offline,
         retryDelay: delayRetry,
         jobs: nextJobs,
         pendingSync,
+        expiresIn,
       });
       if (delay !== null) {
-        timer = setTimeout(() => void poll(true), delay);
+        timer = setTimeout(() => poll(true), delay);
       }
     }
 
     function onVisibilityChange() {
-      if (document.visibilityState === "hidden") {
+      if (hidden()) {
+        // Remember whether this stops polling, so the restore picks it up again.
+        const stopped = timer !== undefined || currentPoll.current !== null;
         clearTimer();
         currentPoll.current?.abort();
+        gate.hide(stopped);
         return;
       }
-      void poll(false);
+      gate.restore();
     }
 
     function onFocus() {
       if (
         shouldRefreshOnFocus({
-          hidden: document.visibilityState === "hidden",
+          hidden: hidden(),
           inFlight: currentPoll.current !== null,
-          now: Date.now(),
+          now: performance.now(),
           lastFreshAt,
         })
       ) {
-        void poll(false);
+        gate.restore();
       }
     }
 
     function onOnline() {
-      if (document.visibilityState !== "hidden") void poll(false);
+      gate.restore();
     }
 
     document.addEventListener("visibilitychange", onVisibilityChange);
+    // A hidden or minimized desktop window stays "visible" to the document.
+    // Only a change matters: the first "show" must not refetch what just loaded.
+    let windowHidden = hidden();
+    const stopWindowWatch = bridge?.onWindowVisibility(() => {
+      if (hidden() === windowHidden) return;
+      windowHidden = hidden();
+      onVisibilityChange();
+    });
     window.addEventListener("focus", onFocus);
     window.addEventListener("online", onOnline);
-    void poll(false);
+    poll(false);
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopWindowWatch?.();
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("online", onOnline);
       clearTimer();
+      gate.dispose();
       lifetime.abort();
     };
   }, [locale, revision]);

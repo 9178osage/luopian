@@ -1,8 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import { TriangleAlert } from "lucide-react";
 
 import { copy, type Locale } from "@/lib/i18n";
+import {
+  getSharedLocale,
+  needsLocaleRead,
+  setSharedLocale,
+  subscribeSharedLocale,
+} from "@/lib/locale-store";
+import { takeOverLocaleRead } from "@/lib/preferences-sync";
 
 const isDesktop = import.meta.env.MODE === "desktop";
 
@@ -12,33 +19,28 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function cachedLocale(): Locale | null {
+  try {
+    const stored = localStorage.getItem("luopian.lang");
+    return stored === "en" || stored === "zh" ? stored : null;
+  } catch {
+    // The error page can render with the default locale.
+    return null;
+  }
+}
+
 export function AppErrorComponent({ error }: ErrorComponentProps) {
-  const [locale, setLocale] = useState<Locale>("zh");
+  // Follows the language LocaleProvider shows, including later switches.
+  const locale = useSyncExternalStore(subscribeSharedLocale, getSharedLocale, () => "zh" as const);
   useEffect(() => {
-    let fallbackStored: Locale | null = null;
-    try {
-      const stored = localStorage.getItem("luopian.lang");
-      if (stored === "en" || stored === "zh") fallbackStored = stored;
-    } catch {
-      // The error page can render with the default locale.
-    }
     if (!isDesktop) {
-      if (fallbackStored) setLocale(fallbackStored);
+      if (needsLocaleRead())
+        setSharedLocale(cachedLocale() ?? getSharedLocale(), { confirmed: true });
       return;
     }
-    const controller = new AbortController();
-    void fetch("/api/preferences", { cache: "no-store", signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(String(response.status));
-        const data = (await response.json()) as { locale?: unknown };
-        if (controller.signal.aborted) return;
-        if (data.locale === "en" || data.locale === "zh") setLocale(data.locale);
-        else if (fallbackStored) setLocale(fallbackStored);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted && fallbackStored) setLocale(fallbackStored);
-      });
-    return () => controller.abort();
+    // If the language is not confirmed and LocaleProvider is gone (an error
+    // above it, or it unmounted mid-retry), read it here. Never writes.
+    return takeOverLocaleRead({ fetcher: fetch, cached: cachedLocale });
   }, []);
   const phrases = copy(locale);
   return (

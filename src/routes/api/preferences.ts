@@ -12,11 +12,19 @@ export const Route = createFileRoute("/api/preferences")({
     middleware: [desktopDownloads],
     handlers: {
       GET: async () => {
-        const { readSavedLocale } = await import("@/lib/preferences.server");
+        const { readSavedPreferences } = await import("@/lib/preferences.server");
         try {
-          return jobJson({ locale: await readSavedLocale() });
+          const saved = await readSavedPreferences();
+          return jobJson({
+            locale: saved.state === "saved" ? saved.locale : null,
+            state: saved.state,
+          });
         } catch {
-          return jobJson({ error: "Could not read preferences." }, 500);
+          // The file exists but could not be read. The client keeps its cached
+          // language for now and must not overwrite the file.
+          return jobJson({ error: "Could not read preferences.", retryable: true }, 503, {
+            "retry-after": "2",
+          });
         }
       },
       PUT: async ({ request }) => {
@@ -27,9 +35,11 @@ export const Route = createFileRoute("/api/preferences")({
         if (input.locale !== "zh" && input.locale !== "en") {
           return jobJson({ error: "Invalid locale." }, 400);
         }
-        const { writeSavedLocale } = await import("@/lib/preferences.server");
+        const { parseChoice, writeSavedLocale } = await import("@/lib/preferences.server");
         try {
-          return jobJson({ locale: await writeSavedLocale(input.locale) });
+          return jobJson({
+            locale: await writeSavedLocale(input.locale, parseChoice(input.choice)),
+          });
         } catch {
           return jobJson({ error: "Could not save preferences." }, 500);
         }

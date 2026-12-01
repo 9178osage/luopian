@@ -355,9 +355,7 @@ function validReady(value: unknown, view: JobView): value is PendingPublish {
         ready.bytes >= (view.file ? 0 : 1))) &&
     (ready.source === undefined || singleSegment(ready.source)) &&
     (ready.verify === undefined ||
-      (ready.verify === true &&
-        !view.file &&
-        ready.source === undefined))
+      (ready.verify === true && !view.file && ready.source === undefined))
   );
 }
 
@@ -2075,20 +2073,41 @@ export async function startJob(input: {
   }
 }
 
-function hasExpired(job: Job) {
-  return job.finishedAt !== null && Date.now() - job.finishedAt > keepFor;
+function hasExpired(job: Job, now = Date.now()) {
+  return job.finishedAt !== null && now - job.finishedAt > keepFor;
 }
 
-export async function listJobs({ verifyFiles = true }: { verifyFiles?: boolean } = {}): Promise<
-  JobView[]
-> {
+/**
+ * The job list and its headers, built from one snapshot at one time. A row that
+ * expired while the views were being checked is dropped, so a finished row in
+ * the body always comes with x-luopian-expires-in.
+ */
+export async function listJobsSnapshot({ verifyFiles = true }: { verifyFiles?: boolean } = {}) {
   await ready();
   let finished = 0;
   const recent = [...store.jobs.values()]
     .filter((job) => job.view.status !== "queued")
     .sort(byRecency)
     .filter((job) => !hasExpired(job) && (job.finishedAt === null || ++finished <= keepCount));
-  return Promise.all([...recent, ...queuedJobs()].map((job) => currentView(job, verifyFiles)));
+  const rows = [...recent, ...queuedJobs()];
+  const views = await Promise.all(rows.map((job) => currentView(job, verifyFiles)));
+  const now = Date.now();
+  const jobs: JobView[] = [];
+  let next = Infinity;
+  rows.forEach((job, index) => {
+    if (hasExpired(job, now)) return;
+    jobs.push(views[index]!);
+    // hasExpired is strict, so the row is gone one millisecond after keepFor.
+    if (job.finishedAt !== null) next = Math.min(next, job.finishedAt + keepFor + 1);
+  });
+  const headers: Record<string, string> = {};
+  if (hasPendingSync()) headers["x-luopian-pending-sync"] = "1";
+  if (next !== Infinity) headers["x-luopian-expires-in"] = String(Math.max(0, next - now));
+  return { jobs, headers };
+}
+
+export async function listJobs(options: { verifyFiles?: boolean } = {}): Promise<JobView[]> {
+  return (await listJobsSnapshot(options)).jobs;
 }
 
 async function findJob(id: string) {

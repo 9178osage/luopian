@@ -7,6 +7,7 @@ export function parseLocale(value: unknown): Locale {
 const zh = {
   title: "落片",
   language: "语言",
+  preferenceUnsaved: "当前语言已切换，偏好尚未保存",
   heading: "下载视频或音频",
   fileHeading: "下载视频、音频或文件",
   link: "YouTube 或哔哩哔哩链接",
@@ -87,6 +88,7 @@ const zh = {
 const en: typeof zh = {
   title: "Luopian",
   language: "Language",
+  preferenceUnsaved: "Language changed, but the preference isn’t saved yet",
   heading: "Download video or audio",
   fileHeading: "Download videos, audio or files",
   link: "YouTube or Bilibili link",

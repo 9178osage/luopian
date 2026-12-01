@@ -1001,6 +1001,103 @@ console.log(JSON.stringify({ listed, exists }));`,
   assert.deepEqual(JSON.parse(stdout), { listed: 1, exists: false });
 });
 
+portable("the job list says when its next finished job expires", async () => {
+  const directory = await mkdtemp(path.join(temp, "expiry-header-"));
+  const id = randomUUID();
+  const finishedAt = Date.now() - 3 * 60 * 60 * 1000 + 1500;
+  await saveManifest(directory, id, {
+    schema: 1,
+    ownerPid: process.pid,
+    locale: "en",
+    finishedAt,
+    view: {
+      ...input(good),
+      id,
+      status: "canceled",
+      percent: null,
+      speed: null,
+      eta: null,
+      filename: null,
+      bytes: null,
+      error: null,
+      startedAt: finishedAt - 1000,
+    },
+  });
+  const { stdout } = await restoreIn(
+    directory,
+    `const { listJobsSnapshot } = await import(${JSON.stringify(engineUrl)});
+const list = async () => {
+  const { jobs, headers } = await listJobsSnapshot();
+  return { listed: jobs.length, headers };
+};
+const before = await list();
+await new Promise((resolve) => setTimeout(resolve, Number(before.headers["x-luopian-expires-in"]) + 50));
+const after = await list();
+console.log(JSON.stringify({ before, after }));`,
+  );
+  const { before, after } = JSON.parse(stdout);
+  assert.equal(before.listed, 1);
+  const expiresIn = Number(before.headers["x-luopian-expires-in"]);
+  assert.ok(expiresIn > 0 && expiresIn <= 1501, String(expiresIn));
+  // At the advertised time the job has left the list, and nothing else is scheduled.
+  assert.deepEqual(after, { listed: 0, headers: {} });
+});
+
+portable("a job that expires while the list is built is not sent without its expiry", async () => {
+  const directory = await mkdtemp(path.join(temp, "expiry-race-"));
+  const id = randomUUID();
+  const keepFor = 3 * 60 * 60 * 1000;
+  const finishedAt = Date.now() - keepFor + 60_000;
+  await saveManifest(directory, id, {
+    schema: 1,
+    ownerPid: process.pid,
+    locale: "en",
+    finishedAt,
+    view: {
+      ...input(good),
+      id,
+      status: "done",
+      percent: 100,
+      speed: null,
+      eta: null,
+      filename: "clip.mp4",
+      bytes: 5,
+      error: null,
+      startedAt: finishedAt - 1000,
+    },
+  });
+  await mkdir(path.join(directory, id, "files"));
+  await writeFile(path.join(directory, id, "files", "clip.mp4"), "video");
+  // The clock crosses the expiry while the finished file is being checked.
+  const { stdout } = await restoreIn(
+    directory,
+    `import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+const realNow = Date.now;
+let clock = null;
+Date.now = () => clock ?? realNow();
+const realLstat = fs.lstat;
+fs.lstat = async (file, ...rest) => {
+  if (clock !== null && String(file).endsWith("clip.mp4")) clock = ${finishedAt + keepFor + 1};
+  return realLstat(file, ...rest);
+};
+syncBuiltinESMExports();
+const { listJobsSnapshot } = await import(${JSON.stringify(engineUrl)});
+const fresh = await listJobsSnapshot();
+clock = ${finishedAt + keepFor};
+const crossing = await listJobsSnapshot();
+console.log(JSON.stringify({ fresh: fresh.jobs.length, crossing }));`,
+  );
+  const { fresh, crossing } = JSON.parse(stdout);
+  assert.equal(fresh, 1);
+  const finishedRows = crossing.jobs.filter((job) => job.status !== "running");
+  assert.ok(
+    finishedRows.length === 0 || crossing.headers["x-luopian-expires-in"] !== undefined,
+    JSON.stringify(crossing),
+  );
+  assert.deepEqual(crossing, { jobs: [], headers: {} });
+});
+
 portable("resuming a video discards a cut-off file left under its final name", async (t) => {
   mockDisk(t, async () => ampleDisk);
   const started = await engine.startJob(input(cutMerge));
@@ -1391,7 +1488,12 @@ await engine.shutdownDownloads();`;
         process.execPath,
         ["--experimental-strip-types", "--input-type=module", "-e", script],
         {
-          env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1", ...extraEnv },
+          env: {
+            ...process.env,
+            LUOPIAN_ROOT: directory,
+            LUOPIAN_SINGLE_INSTANCE: "1",
+            ...extraEnv,
+          },
           timeout: 15000,
         },
       );
@@ -1963,7 +2065,10 @@ console.log(JSON.stringify({
       opaque: { status: "error", http: 404 },
       corrupt: { status: "error", http: 404 },
     });
-    assert.equal(await readFile(path.join(directory, permId, "files", filename), "utf8"), "no-perm video");
+    assert.equal(
+      await readFile(path.join(directory, permId, "files", filename), "utf8"),
+      "no-perm video",
+    );
     assert.equal(
       await readFile(path.join(directory, opaqueId, "files", filename), "utf8"),
       "opaque- video",
@@ -2266,7 +2371,12 @@ portable(
         failMove = false;
         throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
       }
-      if (!delayedPendingWrite && targetId && toStr.includes(targetId) && path.basename(toStr) === jobManifest) {
+      if (
+        !delayedPendingWrite &&
+        targetId &&
+        toStr.includes(targetId) &&
+        path.basename(toStr) === jobManifest
+      ) {
         const saved = JSON.parse(await readFile(fromStr, "utf8").catch(() => "null"));
         if (saved?.ready && saved?.view?.id === targetId) {
           delayedPendingWrite = true;
@@ -2315,7 +2425,9 @@ portable(
       expectedHash,
     );
     await assert.rejects(access(path.join(root, started.id, "transfer")), { code: "ENOENT" });
-    const manifestData = JSON.parse(await readFile(path.join(root, started.id, jobManifest), "utf8"));
+    const manifestData = JSON.parse(
+      await readFile(path.join(root, started.id, jobManifest), "utf8"),
+    );
     assert.equal(manifestData.view.status, "done");
     assert.equal(manifestData.ready, undefined);
   },
@@ -2451,7 +2563,10 @@ console.log(JSON.stringify({ id: started.id, status: view?.status }));`;
     const stagedFile = path.join(lockedJobDir, "transfer", `片段 [${good}].mp4`);
 
     assert.equal(await readFile(stagedFile, "utf8"), "synthetic video");
-    assert.equal(JSON.parse(await readFile(path.join(lockedJobDir, jobManifest), "utf8")).view.status, "running");
+    assert.equal(
+      JSON.parse(await readFile(path.join(lockedJobDir, jobManifest), "utf8")).view.status,
+      "running",
+    );
 
     if (usePosixChmod) {
       await chmod(lockedFilesDir, 0o700);
@@ -2548,7 +2663,9 @@ console.log(JSON.stringify({ id: started.id, status: view?.status }));`;
       },
     );
     const { id: flowAId } = JSON.parse(first.stdout);
-    const flowAManifest = JSON.parse(await readFile(path.join(directory, flowAId, jobManifest), "utf8"));
+    const flowAManifest = JSON.parse(
+      await readFile(path.join(directory, flowAId, jobManifest), "utf8"),
+    );
     assert.equal(flowAManifest.ready?.filename, stagedName);
     assert.equal(flowAManifest.ready?.bytes, 15);
 
@@ -2660,7 +2777,9 @@ portable(
     await waitFor(started, (item) => item.status === "error");
     const stagedName = `片段 [${good}].mp4`;
     const stagedPath = path.join(root, started.id, "transfer", stagedName);
-    const pendingManifest = JSON.parse(await readFile(path.join(root, started.id, jobManifest), "utf8"));
+    const pendingManifest = JSON.parse(
+      await readFile(path.join(root, started.id, jobManifest), "utf8"),
+    );
     assert.equal(pendingManifest.ready?.bytes, 15);
     await truncate(stagedPath, 3);
     failInspectReaddir = false;
@@ -2947,7 +3066,10 @@ portable(
     let targetId = "";
 
     const mockedLstat = t.mock.method(fs, "lstat", async (target, ...rest) => {
-      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName)) {
+      if (
+        targetId &&
+        path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName)
+      ) {
         lstatCalls += 1;
         if (failLstatCalls.has(lstatCalls)) {
           throw Object.assign(new Error("input/output error"), { code: "EIO" });
@@ -2956,7 +3078,10 @@ portable(
       return originalLstat(target, ...rest);
     });
     const mockedOpen = t.mock.method(fs, "open", async (target, ...rest) => {
-      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName)) {
+      if (
+        targetId &&
+        path.resolve(String(target)) === path.join(root, targetId, "transfer", stagedName)
+      ) {
         openCalls += 1;
         if (failOpenCalls.has(openCalls)) {
           throw Object.assign(new Error("input/output error"), { code: "EIO" });
@@ -3021,7 +3146,11 @@ portable(
       truncatedHybrid,
       (item) => item.status === "error" && /complete file/.test(item.error ?? ""),
     );
-    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, bytes: 15, verify: true });
+    assert.deepEqual(observedPendingManifest?.ready, {
+      filename: stagedName,
+      bytes: 15,
+      verify: true,
+    });
     assert.equal(failedHybrid.status, "error");
     assert.equal((await engine.openJobFile(truncatedHybrid.id)).status, 404);
 
@@ -3029,7 +3158,11 @@ portable(
     const intactHybrid = await engine.startJob(input(good));
     targetId = intactHybrid.id;
     const doneHybrid = await waitFor(intactHybrid, (item) => item.status === "done");
-    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, bytes: 15, verify: true });
+    assert.deepEqual(observedPendingManifest?.ready, {
+      filename: stagedName,
+      bytes: 15,
+      verify: true,
+    });
     assert.equal(doneHybrid.filename, stagedName);
     const hybridRes = await engine.openJobFile(intactHybrid.id);
     assert.equal(hybridRes.status, 200);
@@ -3069,7 +3202,10 @@ portable(
     );
     assert.equal(playableManifest.unverified, true);
     assert.equal(playableManifest.ready, undefined);
-    assert.equal(await readFile(path.join(root, playableUnknown.id, "transfer", stagedName), "utf8"), "synthet");
+    assert.equal(
+      await readFile(path.join(root, playableUnknown.id, "transfer", stagedName), "utf8"),
+      "synthet",
+    );
 
     // Subcase C3: both lstat #1 and open #1 fail EIO, file stays intact -> unverified error, 404, intact file preserved.
     resetCase([1], [1]);
@@ -3100,7 +3236,11 @@ portable(
       truncatedPost,
       (item) => item.status === "error" && /complete file/.test(item.error ?? ""),
     );
-    assert.deepEqual(observedPendingManifest?.ready, { filename: stagedName, bytes: 15, verify: true });
+    assert.deepEqual(observedPendingManifest?.ready, {
+      filename: stagedName,
+      bytes: 15,
+      verify: true,
+    });
     assert.equal(failedPost.status, "error");
     assert.equal((await engine.openJobFile(truncatedPost.id)).status, 404);
   },
@@ -3322,7 +3462,9 @@ console.log(JSON.stringify({ status: found?.status, http }));`;
     );
     assert.deepEqual(JSON.parse(legacyRestart.stdout), { status: "error", http: 404 });
     assert.equal(await readFile(legacyPublished, "utf8"), "synthetic video");
-    const legacyManifest = JSON.parse(await readFile(path.join(legacyDir, legacyId, jobManifest), "utf8"));
+    const legacyManifest = JSON.parse(
+      await readFile(path.join(legacyDir, legacyId, jobManifest), "utf8"),
+    );
     assert.equal(legacyManifest.unverified, true);
     assert.equal(legacyManifest.ready, undefined);
     assert.equal(legacyManifest.view.status, "error");
@@ -3346,7 +3488,10 @@ portable(
     let observedPendingManifest = null;
 
     const mockedLstat = t.mock.method(fs, "lstat", async (target, ...rest) => {
-      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)) {
+      if (
+        targetId &&
+        path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)
+      ) {
         lstatCount += 1;
         if (lstatCount === 2) {
           throw Object.assign(new Error("io error"), { code: "EIO" });
@@ -3383,7 +3528,11 @@ portable(
       truncated,
       (item) => item.status === "error" && item.error !== "Storage error",
     );
-    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.deepEqual(observedPendingManifest?.ready, {
+      filename: mp3Name,
+      bytes: 15,
+      verify: true,
+    });
     assert.equal(failedTruncated.status, "error");
     assert.match(failedTruncated.error ?? "", /complete file/);
     assert.equal((await engine.openJobFile(truncated.id)).status, 404);
@@ -3396,7 +3545,11 @@ portable(
     const intact = await engine.startJob(mp3Input);
     targetId = intact.id;
     const doneIntact = await waitFor(intact, (item) => item.status === "done");
-    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.deepEqual(observedPendingManifest?.ready, {
+      filename: mp3Name,
+      bytes: 15,
+      verify: true,
+    });
     assert.equal(doneIntact.filename, mp3Name);
 
     const intactRes = await engine.openJobFile(intact.id);
@@ -3431,7 +3584,10 @@ portable(
     let targetId = "";
 
     const mockedLstat = t.mock.method(fs, "lstat", async (target, ...rest) => {
-      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)) {
+      if (
+        targetId &&
+        path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)
+      ) {
         lstatCalls += 1;
         if (failLstatCalls.has(lstatCalls)) {
           throw Object.assign(new Error("io error"), { code: "EIO" });
@@ -3440,7 +3596,10 @@ portable(
       return originalLstat(target, ...rest);
     });
     const mockedOpen = t.mock.method(fs, "open", async (target, ...rest) => {
-      if (targetId && path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)) {
+      if (
+        targetId &&
+        path.resolve(String(target)) === path.join(root, targetId, "transfer", mp3Name)
+      ) {
         openCalls += 1;
         if (failOpenCalls.has(openCalls)) {
           throw Object.assign(new Error("io error"), { code: "EIO" });
@@ -3504,7 +3663,11 @@ portable(
       truncatedHybridMp3,
       (item) => item.status === "error" && /complete file/.test(item.error ?? ""),
     );
-    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.deepEqual(observedPendingManifest?.ready, {
+      filename: mp3Name,
+      bytes: 15,
+      verify: true,
+    });
     assert.equal(failedHybridMp3.status, "error");
     assert.equal((await engine.openJobFile(truncatedHybridMp3.id)).status, 404);
 
@@ -3512,7 +3675,11 @@ portable(
     const intactHybridMp3 = await engine.startJob(mp3Input);
     targetId = intactHybridMp3.id;
     const doneHybridMp3 = await waitFor(intactHybridMp3, (item) => item.status === "done");
-    assert.deepEqual(observedPendingManifest?.ready, { filename: mp3Name, bytes: 15, verify: true });
+    assert.deepEqual(observedPendingManifest?.ready, {
+      filename: mp3Name,
+      bytes: 15,
+      verify: true,
+    });
     assert.equal(doneHybridMp3.filename, mp3Name);
     const intactHybridRes = await engine.openJobFile(intactHybridMp3.id);
     assert.equal(intactHybridRes.status, 200);

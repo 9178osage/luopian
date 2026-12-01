@@ -25,6 +25,12 @@ jobs:
       - run: npm run dist:win -- --publish never
       - name: Check the packaged runtime
         run: node scripts/desktop-bundle-check.mjs release/win-unpacked/resources/luopian
+      # npm test runs before the build, so the desktop API test skips there. Run it
+      # again against the fresh dist/desktop, where a missing build is a failure.
+      - name: Test the desktop preferences API
+        env:
+          LUOPIAN_REQUIRE_DESKTOP_BUNDLE: "1"
+        run: node --experimental-strip-types --test scripts/preferences.test.mjs
       - name: Check the installer exists
         shell: pwsh
         run: |

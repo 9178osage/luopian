@@ -41,3 +41,253 @@ export async function rotateLog(file, limit) {
   await rename(file, previous);
   return true;
 }
+
+/** IPC channel for the native window's visibility; preload.cjs uses the same name. */
+export const windowVisibilityChannel = "luopian:window-visibility";
+const visibilityEvents = ["hide", "minimize", "restore", "show"];
+
+/**
+ * Reports whether a BrowserWindow can be seen. A hidden or minimized window
+ * keeps document.visibilityState "visible", so the page is told directly.
+ * Returns a function that stops watching.
+ */
+export function watchWindowVisibility(window, send) {
+  // Keep the webContents now: reading window.webContents after the window is
+  // destroyed throws "Object has been destroyed".
+  const contents = window.webContents;
+  const report = () => {
+    if (!window.isDestroyed()) send(window.isVisible() && !window.isMinimized());
+  };
+  for (const name of visibilityEvents) window.on(name, report);
+  contents.on("did-finish-load", report);
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    if (!window.isDestroyed()) {
+      for (const name of visibilityEvents) window.off(name, report);
+    }
+    if (!contents.isDestroyed()) contents.off("did-finish-load", report);
+  };
+}
+
+/** IPC channel for the language the page has not confirmed saving; see preload.cjs. */
+export const pendingLocaleChannel = "luopian:pending-locale";
+/** IPC channel the renderer uses to reserve a process-wide language choice number. */
+export const localeChoiceChannel = "luopian:next-locale-choice";
+
+function readPending(value) {
+  if (value === null) return null;
+  const locale = value?.locale;
+  const choice = value?.choice;
+  if ((locale === "zh" || locale === "en") && Number.isSafeInteger(choice) && choice > 0) {
+    return { locale, choice };
+  }
+  return undefined;
+}
+
+/** How a close-time save ended: "saved", "retry" (5xx, 408, 429, network) or "rejected". */
+export function saveOutcome(response) {
+  if (response.ok) return "saved";
+  return response.status >= 500 || response.status === 408 || response.status === 429
+    ? "retry"
+    : "rejected";
+}
+
+/** A 2xx response only confirms this save when the service echoes this locale. */
+export async function saveLocaleOutcome(response, locale) {
+  const outcome = saveOutcome(response);
+  if (outcome !== "saved") return outcome;
+  try {
+    const saved = await response.json();
+    return saved?.locale === locale ? "saved" : "retry";
+  } catch {
+    return "retry";
+  }
+}
+
+/**
+ * Allocates choice numbers for every window in one main-process lifetime.
+ * A wall-clock rollback cannot make a newly allocated choice older.
+ */
+export function createLocaleChoiceAllocator(now = Date.now) {
+  let last = 0;
+  return () => {
+    last = Math.max(last + 1, Math.trunc(now()));
+    return last;
+  };
+}
+
+/**
+ * Holds the newest language the page has not confirmed saving, so it can be
+ * sent before the window closes or the app quits. `put(locale, choice,
+ * timeoutMs)` saves through the local service and resolves with saveOutcome();
+ * a throw counts as "retry". The value is only cleared after the service
+ * confirmed it (or rejected it outright); retryable failures are retried.
+ * One deadline, fixed when a flush starts, covers every send and retry in it.
+ */
+export function createLocaleFlusher({
+  put,
+  timeoutMs = 3000,
+  retryDelayMs = 200,
+  now = () => performance.now(),
+}) {
+  let pending = null;
+  let flushing = null;
+  function sleep(ms) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      timer.unref?.();
+    });
+  }
+  async function attempt(current, remaining) {
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve("retry"), remaining);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([
+        Promise.resolve()
+          .then(() => put(current.locale, current.choice, remaining))
+          .catch(() => "retry"),
+        timeout,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function run() {
+    const deadline = now() + timeoutMs;
+    try {
+      while (pending !== null) {
+        const remaining = deadline - now();
+        if (remaining <= 0) break;
+        const current = pending;
+        const outcome = await attempt(current, remaining);
+        // A newer choice arrived meanwhile: send that next.
+        if (pending !== current) continue;
+        if (outcome === "saved" || outcome === "rejected") {
+          pending = null;
+          break;
+        }
+        const left = deadline - now();
+        if (left <= 0) break;
+        await sleep(Math.min(retryDelayMs, left));
+      }
+    } finally {
+      flushing = null;
+    }
+  }
+  return {
+    /** Accepts { locale: "zh" | "en", choice } or null (nothing unsaved); anything else is ignored. */
+    set(value) {
+      const next = readPending(value);
+      if (next !== undefined) pending = next;
+    },
+    pending: () => pending,
+    flush() {
+      flushing ??= run();
+      return flushing;
+    },
+  };
+}
+
+/**
+ * Coordinates every before-quit event through one save/stop/final-quit pass.
+ * Repeated requests are prevented while the pass runs and share its promise.
+ */
+export function createQuitCoordinator({
+  flush,
+  stop,
+  allowClose = () => undefined,
+  quit,
+  onStart = () => undefined,
+  onError = () => undefined,
+}) {
+  let started = false;
+  let ready = false;
+  let running = null;
+  async function finish() {
+    try {
+      await flush();
+    } catch (error) {
+      onError(error);
+    }
+    try {
+      await stop();
+    } catch (error) {
+      onError(error);
+    }
+    try {
+      await allowClose();
+    } catch (error) {
+      onError(error);
+    } finally {
+      ready = true;
+    }
+    try {
+      await quit();
+    } catch (error) {
+      onError(error);
+    }
+  }
+  return {
+    beforeQuit(event) {
+      if (ready) return undefined;
+      event.preventDefault();
+      if (!started) {
+        started = true;
+        onStart();
+        running = finish();
+      }
+      return running;
+    },
+    started: () => started,
+    ready: () => ready,
+  };
+}
+
+/** True when a failed window load only means the user closed that window (or is quitting). */
+export function loadAbortedByUser({ quitting, window, current, closeApproved = false }) {
+  if (quitting) return true;
+  if (closeApproved) return true;
+  // Before the first window exists, a failure is a real startup error.
+  if (!window) return false;
+  return window.isDestroyed() || current !== window;
+}
+
+/**
+ * Delays closing `window` until the newest unsaved language is flushed (or the
+ * flush times out), then closes it for real. Returns a function that stops it.
+ */
+export function holdCloseForLocale(window, flusher) {
+  let releasing = false;
+  let closeAllowed = false;
+  let closeApproved = false;
+  const onClose = (event) => {
+    if (closeAllowed || flusher.pending() === null) {
+      closeApproved = true;
+      return;
+    }
+    event.preventDefault();
+    if (releasing) return;
+    releasing = true;
+    void flusher.flush().finally(() => {
+      closeAllowed = true;
+      closeApproved = true;
+      if (!window.isDestroyed()) window.close();
+    });
+  };
+  window.on("close", onClose);
+  const dispose = () => {
+    if (!window.isDestroyed()) window.off("close", onClose);
+  };
+  dispose.allowClose = () => {
+    closeAllowed = true;
+    closeApproved = true;
+  };
+  dispose.isCloseApproved = () => closeApproved;
+  dispose.isClosing = dispose.isCloseApproved;
+  return dispose;
+}

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, session, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from "electron";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -6,7 +6,21 @@ import { access, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseUrl, readSavedLocaleFile, rotateLog } from "./runtime.mjs";
+import {
+  createLocaleChoiceAllocator,
+  createLocaleFlusher,
+  createQuitCoordinator,
+  holdCloseForLocale,
+  loadAbortedByUser,
+  localeChoiceChannel,
+  parseUrl,
+  pendingLocaleChannel,
+  readSavedLocaleFile,
+  rotateLog,
+  saveLocaleOutcome,
+  watchWindowVisibility,
+  windowVisibilityChannel,
+} from "./runtime.mjs";
 
 const appDir = path.dirname(fileURLToPath(import.meta.url));
 const runtimeDir = app.isPackaged
@@ -17,9 +31,11 @@ const logLimit = 5 * 1024 ** 2;
 
 let worker = null;
 let mainWindow = null;
+let mainContents = null;
 let opening = false;
 let quitting = false;
 let failed = false;
+let mainCloseGate = null;
 
 function showFailure(error) {
   if (failed || quitting) return;
@@ -157,7 +173,7 @@ async function startWorker() {
       windowsHide: true,
     },
   );
-  const current = { child, origin: null, desktopSession: null, stopped: false };
+  const current = { child, origin: null, desktopSession: null, stopped: false, token };
   worker = current;
   if (log) {
     child.stdout.pipe(log, { end: false });
@@ -201,6 +217,36 @@ function stopWorker() {
   });
 }
 
+// The newest language the page has not confirmed saving. It is sent through the
+// local service before the window closes or the app quits.
+const localeFlusher = createLocaleFlusher({
+  put: async (locale, choice, timeoutMs) => {
+    if (!worker?.origin || worker.stopped) return "rejected";
+    const response = await fetch(`${worker.origin}/api/preferences`, {
+      method: "PUT",
+      headers: { "content-type": "application/json", "X-Luopian-Desktop": worker.token },
+      // The same choice number as the page's own request, so a late older one loses.
+      body: JSON.stringify({ locale, choice }),
+      signal: AbortSignal.timeout(Math.max(1, Math.min(2500, timeoutMs))),
+    });
+    return saveLocaleOutcome(response, locale);
+  },
+});
+const nextLocaleChoice = createLocaleChoiceAllocator();
+
+ipcMain.on(pendingLocaleChannel, (event, value) => {
+  if (mainContents && event.sender === mainContents) localeFlusher.set(value);
+});
+ipcMain.on(localeChoiceChannel, (event, locale) => {
+  if (!mainContents || event.sender !== mainContents || (locale !== "zh" && locale !== "en")) {
+    event.returnValue = 0;
+    return;
+  }
+  const choice = nextLocaleChoice();
+  localeFlusher.set({ locale, choice });
+  event.returnValue = choice;
+});
+
 function openExternal(url) {
   const protocol = parseUrl(url)?.protocol;
   if (protocol === "https:" || protocol === "http:") {
@@ -217,6 +263,8 @@ async function openWindow() {
     return;
   }
   opening = true;
+  let window = null;
+  let closeGate = null;
   try {
     if (!worker) await startWorker();
     if (quitting || !worker?.origin) return;
@@ -224,7 +272,7 @@ async function openWindow() {
     const savedLocale = await readSavedLocaleFile(
       path.join(process.env.LUOPIAN_USER_DATA || app.getPath("userData"), "preferences.json"),
     );
-    const window = new BrowserWindow({
+    window = new BrowserWindow({
       width: 1100,
       height: 780,
       minWidth: 460,
@@ -234,6 +282,8 @@ async function openWindow() {
       backgroundColor: "#11131a",
       webPreferences: {
         session: desktopSession,
+        // Only forwards window visibility to the page; see preload.cjs.
+        preload: path.join(appDir, "preload.cjs"),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -241,16 +291,27 @@ async function openWindow() {
       show: false,
     });
     mainWindow = window;
+    const contents = window.webContents;
+    mainContents = contents;
+    const unwatch = watchWindowVisibility(window, (visible) => {
+      if (!contents.isDestroyed()) contents.send(windowVisibilityChannel, visible);
+    });
+    closeGate = holdCloseForLocale(window, localeFlusher);
+    mainCloseGate = closeGate;
     window.once("closed", () => {
-      mainWindow = null;
+      unwatch();
+      closeGate?.();
+      if (mainCloseGate === closeGate) mainCloseGate = null;
+      if (mainWindow === window) mainWindow = null;
+      if (mainContents === contents) mainContents = null;
     });
     window.once("ready-to-show", () => window.show());
-    window.webContents.setWindowOpenHandler(({ url }) => {
+    contents.setWindowOpenHandler(({ url }) => {
       openExternal(url);
       return { action: "deny" };
     });
     for (const eventName of ["will-navigate", "will-redirect"]) {
-      window.webContents.on(eventName, (event) => {
+      contents.on(eventName, (event) => {
         if (parseUrl(event.url)?.origin === origin) return;
         event.preventDefault();
         if (eventName === "will-navigate") openExternal(event.url);
@@ -258,6 +319,18 @@ async function openWindow() {
     }
     await window.loadURL(`${origin}/`);
   } catch (error) {
+    // Closing the window or quitting while the page loads aborts the load.
+    // Service start, bundle and window creation errors still show the failure.
+    if (
+      loadAbortedByUser({
+        quitting,
+        window,
+        current: mainWindow,
+        closeApproved: closeGate?.isCloseApproved(),
+      })
+    ) {
+      return;
+    }
     showFailure(error);
   } finally {
     opening = false;
@@ -276,11 +349,16 @@ if (!app.requestSingleInstanceLock()) {
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
-  app.on("before-quit", (event) => {
-    if (quitting) return;
-    event.preventDefault();
-    quitting = true;
-    void stopWorker().finally(() => app.quit());
+  const quitCoordinator = createQuitCoordinator({
+    flush: () => localeFlusher.flush(),
+    stop: stopWorker,
+    allowClose: () => mainCloseGate?.allowClose(),
+    quit: () => app.quit(),
+    onStart: () => {
+      quitting = true;
+    },
+    onError: (error) => console.error("[落片]", error),
   });
+  app.on("before-quit", (event) => quitCoordinator.beforeQuit(event));
   void app.whenReady().then(openWindow, showFailure);
 }
