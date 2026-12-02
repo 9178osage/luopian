@@ -31,7 +31,27 @@ if (tar.version !== "8.0.2") {
 
 const installFile = path.join(root, "node_modules", "node-gyp", "lib", "install.js");
 const source = readFileSync(installFile, "utf8");
-const patched = `const checksum = new ShaSum((_, value) => {
+const patched = `await pipeline(
+              res.body,
+              // content checksum
+              new ShaSum((_, checksum) => {
+                const filename = path.basename(release.tarballUrl).trim()
+                contentShasums[filename] = checksum
+                log.verbose('content checksum', filename, checksum)
+              }),
+              async (input) => {
+                await tar.extract({
+                  input,
+                  strip: 1,
+                  cwd: tarExtractDir,
+                  filter: isValid,
+                  onwarn
+                })
+              }
+            )`;
+if (source.includes(patched)) process.exit(0);
+
+const firstPatch = `const checksum = new ShaSum((_, value) => {
               const filename = path.basename(release.tarballUrl).trim()
               contentShasums[filename] = value
               log.verbose('content checksum', filename, value)
@@ -43,7 +63,6 @@ const patched = `const checksum = new ShaSum((_, value) => {
               filter: isValid,
               onwarn
             })`;
-if (source.includes(patched)) process.exit(0);
 
 const unpatched = `await pipeline(
               res.body,
@@ -61,7 +80,12 @@ const unpatched = `await pipeline(
               })
             )`;
 if (!source.includes(unpatched)) {
-  throw new Error("node-gyp install.js no longer matches the tar 8 compatibility patch.");
+  if (!source.includes(firstPatch)) {
+    throw new Error("node-gyp install.js no longer matches the tar 8 compatibility patch.");
+  }
+  writeFileSync(installFile, source.replace(firstPatch, patched));
+  console.log("Updated node-gyp 12.4.0 to propagate tar 8 stream failures through pipeline.");
+  process.exit(0);
 }
 writeFileSync(installFile, source.replace(unpatched, patched));
 console.log("Patched node-gyp 12.4.0 to stream header downloads through tar 8.");
