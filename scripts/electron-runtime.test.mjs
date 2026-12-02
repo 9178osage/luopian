@@ -10,11 +10,13 @@ import {
   createLocaleChoiceAllocator,
   createLocaleFlusher,
   createQuitCoordinator,
+  getPendingLocaleChannel,
   holdCloseForLocale,
   loadAbortedByUser,
   localeChoiceChannel,
   parseUrl,
   pendingLocaleChannel,
+  resolveWindowLocale,
   rotateLog,
   saveLocaleOutcome,
   saveOutcome,
@@ -24,6 +26,7 @@ import {
 import {
   desktopWindowBridge,
   isPageHidden,
+  watchPageVisibility,
 } from "../src/components/downloader/window-visibility.ts";
 
 test("malformed URLs from the window are ignored instead of throwing", () => {
@@ -155,7 +158,9 @@ test("the main process reports when the native window is hidden or minimized", (
 test("the preload forwards window visibility to the page", async () => {
   const exposed = {};
   const ipc = new EventEmitter();
+  let carriedPending = { locale: "en", choice: 42 };
   ipc.sendSync = (name, locale) => {
+    if (name === getPendingLocaleChannel) return carriedPending;
     assert.equal(name, localeChoiceChannel);
     assert.equal(locale, "en");
     return 41;
@@ -173,6 +178,14 @@ test("the preload forwards window visibility to the page", async () => {
   const bridge = desktopWindowBridge(exposed);
   assert.ok(bridge);
   assert.equal(bridge.isWindowVisible(), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(bridge.getPendingLocale())), {
+    locale: "en",
+    choice: 42,
+  });
+  for (const invalid of [null, { locale: "fr", choice: 1 }, { locale: "en", choice: 0 }]) {
+    carriedPending = invalid;
+    assert.equal(bridge.getPendingLocale(), null);
+  }
   const seen = [];
   const stop = bridge.onWindowVisibility((visible) => seen.push(visible));
   ipc.emit(windowVisibilityChannel, {}, false);
@@ -450,10 +463,25 @@ test("main-process choice allocation remains increasing across windows and clock
   assert.equal(allocate(), 10_002);
 });
 
-test("a language save confirms the locale echoed by the service", async () => {
+test("a language save confirms the locale echoed by the service and stops retrying when superseded", async () => {
   assert.equal(await saveLocaleOutcome(Response.json({ locale: "en" }), "en"), "saved");
-  assert.equal(await saveLocaleOutcome(Response.json({ locale: "zh" }), "en"), "retry");
+  assert.equal(await saveLocaleOutcome(Response.json({ locale: "zh" }), "en"), "rejected");
+  assert.equal(await saveLocaleOutcome(Response.json({}), "en"), "retry");
   assert.equal(await saveLocaleOutcome(new Response("missing", { status: 503 }), "en"), "retry");
+
+  let attempts = 0;
+  const flusher = createLocaleFlusher({
+    put: async (locale) => {
+      attempts++;
+      return saveLocaleOutcome(Response.json({ locale: "zh" }), locale);
+    },
+    timeoutMs: 100,
+    retryDelayMs: 1,
+  });
+  flusher.set({ locale: "en", choice: 1 });
+  await flusher.flush();
+  assert.equal(attempts, 1);
+  assert.equal(flusher.pending(), null);
 });
 
 test("only a load stopped by closing the window is ignored at startup", () => {
@@ -484,4 +512,94 @@ test("a window closes at once when nothing is unsaved", () => {
   window.close();
   assert.equal(window.isDestroyed(), true);
   assert.equal(window.closeCalls, 1);
+});
+
+test("watchPageVisibility shares one transition state across document and window events", () => {
+  let docHidden = false;
+  let winVisible = true;
+  const docListeners = new Set();
+  const winListeners = new Set();
+  const transitions = [];
+  const stop = watchPageVisibility({
+    isHidden: () => docHidden || !winVisible,
+    subscribeDocument: (listener) => {
+      docListeners.add(listener);
+      return () => docListeners.delete(listener);
+    },
+    subscribeWindow: (listener) => {
+      winListeners.add(listener);
+      return () => winListeners.delete(listener);
+    },
+    onChange: (hidden) => transitions.push(hidden),
+  });
+  const emitDoc = () => {
+    for (const listener of docListeners) listener();
+  };
+  const emitWin = () => {
+    for (const listener of winListeners) listener();
+  };
+
+  docHidden = true;
+  emitDoc();
+  winVisible = false;
+  emitWin();
+  // Window becomes visible while doc is still hidden: still hidden overall.
+  winVisible = true;
+  emitWin();
+  // Document restores, then a duplicate native show event arrives: no second restore.
+  docHidden = false;
+  emitDoc();
+  winVisible = true;
+  emitWin();
+  assert.deepEqual(transitions, [true, false]);
+
+  stop();
+  docHidden = true;
+  emitDoc();
+  assert.deepEqual(transitions, [true, false]);
+  assert.equal(docListeners.size + winListeners.size, 0);
+});
+
+test("reopening a window flushes pending locale before reading disk and preserves failed choices", async () => {
+  let diskLocale = "zh";
+  let shouldSave = true;
+  const events = [];
+  const flusher = createLocaleFlusher({
+    put: async (locale) => {
+      events.push(["flush", locale]);
+      if (!shouldSave) return "retry";
+      diskLocale = locale;
+      return "saved";
+    },
+    timeoutMs: 30,
+    retryDelayMs: 5,
+  });
+  const readSaved = async () => {
+    events.push(["read", diskLocale]);
+    return diskLocale;
+  };
+
+  // Pending choice succeeds on reopen: flushed before disk read, resolved cleanly.
+  flusher.set({ locale: "en", choice: 7 });
+  assert.deepEqual(await resolveWindowLocale(flusher, readSaved), { locale: "en", pending: null });
+  assert.deepEqual(events, [
+    ["flush", "en"],
+    ["read", "en"],
+  ]);
+  assert.equal(flusher.pending(), null);
+
+  // Pending choice still fails on reopen: preserved as pending so stale disk zh is ignored.
+  diskLocale = "zh";
+  shouldSave = false;
+  events.length = 0;
+  flusher.set({ locale: "en", choice: 8 });
+  assert.deepEqual(await resolveWindowLocale(flusher, readSaved), {
+    locale: "en",
+    pending: { locale: "en", choice: 8 },
+  });
+  assert.deepEqual(flusher.pending(), { locale: "en", choice: 8 });
+  assert.equal(
+    events.some(([kind]) => kind === "read"),
+    false,
+  );
 });

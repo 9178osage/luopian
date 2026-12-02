@@ -105,13 +105,20 @@ export function createPollGate({
     start(passive);
     return true;
   }
+  /** The page or window was hidden; `stopped` says a timer or request was dropped. */
+  function hide(stopped: boolean) {
+    cancelRestore();
+    if (stopped) owed = true;
+  }
   return {
     /** Sends now if visible; otherwise remembers that a refresh is owed. */
     request,
-    /** The page or window was hidden; `stopped` says a timer or request was dropped. */
-    hide(stopped: boolean) {
-      cancelRestore();
-      if (stopped) owed = true;
+    hide,
+    /** When a poll ends: allows scheduling while visible, or records owed if hidden. */
+    onComplete(needsFollowUp: boolean) {
+      if (!isHidden()) return true;
+      hide(needsFollowUp);
+      return false;
     },
     /** The page or window became visible (or focused, or online): refresh once. */
     restore() {

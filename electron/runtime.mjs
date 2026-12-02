@@ -73,6 +73,8 @@ export function watchWindowVisibility(window, send) {
 
 /** IPC channel for the language the page has not confirmed saving; see preload.cjs. */
 export const pendingLocaleChannel = "luopian:pending-locale";
+/** IPC channel for reading still-unsaved choice when reopening a window; see preload.cjs. */
+export const getPendingLocaleChannel = "luopian:get-pending-locale";
 /** IPC channel the renderer uses to reserve a process-wide language choice number. */
 export const localeChoiceChannel = "luopian:next-locale-choice";
 
@@ -94,16 +96,35 @@ export function saveOutcome(response) {
     : "rejected";
 }
 
-/** A 2xx response only confirms this save when the service echoes this locale. */
+/**
+ * A 2xx response confirms the save when the service echoes `locale`. If it
+ * echoes another valid locale, a newer choice already superseded this save,
+ * so the flusher stops retrying. Unexpected payloads still trigger a retry.
+ */
 export async function saveLocaleOutcome(response, locale) {
   const outcome = saveOutcome(response);
   if (outcome !== "saved") return outcome;
   try {
     const saved = await response.json();
-    return saved?.locale === locale ? "saved" : "retry";
+    if (saved?.locale === locale) return "saved";
+    if (saved?.locale === "zh" || saved?.locale === "en") return "rejected";
+    return "retry";
   } catch {
     return "retry";
   }
+}
+
+/**
+ * Resolves initial window locale when opening or reopening a window. Any
+ * still-unsaved pending choice is flushed before reading disk; if flushing
+ * still fails, keeps that pending choice instead of loading stale disk state.
+ */
+export async function resolveWindowLocale(flusher, readSaved) {
+  if (flusher.pending() !== null) await flusher.flush();
+  const pending = flusher.pending();
+  if (pending !== null) return { locale: pending.locale, pending };
+  const saved = await readSaved();
+  return { locale: saved, pending: null };
 }
 
 /**

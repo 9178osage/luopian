@@ -12,7 +12,7 @@ import {
   readExpiresIn,
   shouldRefreshOnFocus,
 } from "./poll-policy";
-import { desktopWindowBridge, isPageHidden } from "./window-visibility";
+import { desktopWindowBridge, isPageHidden, watchPageVisibility } from "./window-visibility";
 
 export { isActive };
 
@@ -90,20 +90,20 @@ export function useDownloads(locale: Locale) {
       }
       if (lifetime.signal.aborted || controller.signal.aborted) return;
       const delay = nextPollDelay({
-        hidden: hidden(),
+        hidden: false,
         offline,
         retryDelay: delayRetry,
         jobs: nextJobs,
         pendingSync,
         expiresIn,
       });
-      if (delay !== null) {
+      if (delay !== null && gate.onComplete(true)) {
         timer = setTimeout(() => poll(true), delay);
       }
     }
 
-    function onVisibilityChange() {
-      if (hidden()) {
+    function onVisibilityChange(nowHidden: boolean) {
+      if (nowHidden) {
         // Remember whether this stops polling, so the restore picks it up again.
         const stopped = timer !== undefined || currentPoll.current !== null;
         clearTimer();
@@ -131,21 +131,20 @@ export function useDownloads(locale: Locale) {
       gate.restore();
     }
 
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    // A hidden or minimized desktop window stays "visible" to the document.
-    // Only a change matters: the first "show" must not refetch what just loaded.
-    let windowHidden = hidden();
-    const stopWindowWatch = bridge?.onWindowVisibility(() => {
-      if (hidden() === windowHidden) return;
-      windowHidden = hidden();
-      onVisibilityChange();
+    const stopVisibility = watchPageVisibility({
+      isHidden: hidden,
+      subscribeDocument: (listener) => {
+        document.addEventListener("visibilitychange", listener);
+        return () => document.removeEventListener("visibilitychange", listener);
+      },
+      subscribeWindow: bridge ? (listener) => bridge.onWindowVisibility(listener) : undefined,
+      onChange: onVisibilityChange,
     });
     window.addEventListener("focus", onFocus);
     window.addEventListener("online", onOnline);
     poll(false);
     return () => {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      stopWindowWatch?.();
+      stopVisibility();
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("online", onOnline);
       clearTimer();

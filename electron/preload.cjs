@@ -21,6 +21,14 @@ contextBridge.exposeInMainWorld("luopianDesktop", {
       ipcRenderer.send("luopian:pending-locale", { locale: value, choice });
     }
   },
+  getPendingLocale: () => {
+    const pending = ipcRenderer.sendSync("luopian:get-pending-locale");
+    return (pending?.locale === "zh" || pending?.locale === "en") &&
+      Number.isSafeInteger(pending?.choice) &&
+      pending.choice > 0
+      ? { locale: pending.locale, choice: pending.choice }
+      : null;
+  },
   nextLocaleChoice: (locale) => {
     if (locale !== "zh" && locale !== "en") return null;
     const choice = ipcRenderer.sendSync("luopian:next-locale-choice", locale);

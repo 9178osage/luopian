@@ -96,7 +96,9 @@ export async function syncStartupLocale({
     const result = await fetchSavedLocale(fetcher, signal);
     if (!active()) return result.kind;
     const { locale, migrate } = startupLocale(result, cached);
-    if (locale) apply(locale, result.kind !== "retryable");
+    if (locale || result.kind !== "retryable") {
+      apply(locale ?? "zh", result.kind !== "retryable");
+    }
     if (migrate && locale) await persist(locale);
     if (result.kind !== "retryable" || attempt >= attempts) return result.kind;
     await wait(retryDelayMs, signal);
@@ -114,6 +116,11 @@ let lastChoice = 0;
 export function nextChoice(now = Date.now()) {
   lastChoice = Math.max(now, lastChoice + 1);
   return lastChoice;
+}
+
+/** Resets page-local choice counter for isolated tests. */
+export function resetChoiceCounter() {
+  lastChoice = 0;
 }
 
 /** Saves a language choice. False when the service did not confirm it. */
@@ -190,9 +197,15 @@ export function createPreferenceSaver(
     draining ??= drain();
     return draining;
   }
+  function seedUnsaved(locale: Locale) {
+    if ((latest !== null && latest !== locale) || waiting !== null || draining !== null) return;
+    latest = locale;
+    onFailure(locale);
+  }
   return {
     choose,
     retry: () => (latest ? choose(latest) : Promise.resolve(false)),
+    seedUnsaved,
   };
 }
 

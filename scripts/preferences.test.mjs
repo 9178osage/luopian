@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { readSavedLocaleFile } from "../electron/runtime.mjs";
@@ -16,6 +16,7 @@ import {
   PreferencesReadError,
   readSavedLocale,
   readSavedPreferences,
+  resetPreferencesState,
   writeSavedLocale,
 } from "../src/lib/preferences.server.ts";
 import {
@@ -23,6 +24,7 @@ import {
   getSharedLocale,
   isSharedLocaleConfirmed,
   needsLocaleRead,
+  resetSharedLocale,
   setSharedLocale,
   subscribeSharedLocale,
 } from "../src/lib/locale-store.ts";
@@ -32,6 +34,7 @@ import {
   fetchSavedLocale,
   nextChoice,
   putLocale,
+  resetChoiceCounter,
   syncStartupLocale,
   takeOverLocaleRead,
 } from "../src/lib/preferences-sync.ts";
@@ -44,6 +47,18 @@ const desktopBundle = path.join(repoRoot, "dist/desktop/server/index.mjs");
 const requireDesktopBundle = process.env.LUOPIAN_REQUIRE_DESKTOP_BUNDLE === "1";
 const canDenyRead =
   process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+
+function resetAllState() {
+  resetPreferencesState();
+  resetSharedLocale();
+  resetChoiceCounter();
+}
+
+beforeEach(resetAllState);
+afterEach(async () => {
+  await flushPreferences();
+  resetAllState();
+});
 
 async function listenFreePort(t) {
   const server = createServer((_request, response) => response.end("occupied"));
@@ -630,7 +645,7 @@ test("the server writes only the newest of several waiting saves", async (t) => 
     syncBuiltinESMExports();
   });
   const results = await Promise.all(["en", "zh", "en", "zh"].map((l) => writeSavedLocale(l)));
-  assert.deepEqual(results, ["en", "zh", "en", "zh"]);
+  assert.deepEqual(results, ["zh", "zh", "zh", "zh"]);
   assert.deepEqual(renamed, ["zh"]);
   assert.equal(await readSavedLocale(), "zh");
 });
@@ -823,4 +838,127 @@ test("a main-process allocator survives renderer recreation and wall-clock rollb
     ["en", 10_000],
     ["zh", 10_001],
   ]);
+});
+
+test("coalesced writes wait for disk rename, share write failures, and never commit failed choices", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-prefs-failure-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "preferences.json");
+  withPreferencesFile(t, file);
+
+  const baseChoice = Date.now() + 1_000_000;
+  assert.equal(await writeSavedLocale("zh", baseChoice), "zh");
+
+  const realRename = fs.rename;
+  let releaseFirst;
+  const firstPaused = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let renameCount = 0;
+  const mocked = t.mock.method(fs, "rename", async (from, to) => {
+    renameCount++;
+    if (renameCount === 1) {
+      await firstPaused;
+      return realRename(from, to);
+    }
+    throw Object.assign(new Error("disk failed"), { code: "EIO" });
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const p1 = writeSavedLocale("zh", baseChoice + 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  const p2 = writeSavedLocale("en", baseChoice + 2);
+  const p3 = writeSavedLocale("en", baseChoice + 3);
+  releaseFirst();
+
+  assert.equal(await p1, "zh");
+  const [r2, r3] = await Promise.allSettled([p2, p3]);
+  assert.equal(r2.status, "rejected", "coalesced write must reject when disk write fails");
+  assert.equal(r2.reason?.code, "EIO");
+  assert.equal(r3.status, "rejected");
+  assert.equal(r3.reason?.code, "EIO");
+
+  // Failed rename must not commit "en" or baseChoice+3; an earlier retry still keeps/writes "zh".
+  assert.equal(await writeSavedLocale("zh", baseChoice), "zh");
+  assert.equal(await readSavedLocale(), "zh");
+});
+
+test("fresh install and invalid server state confirm default zh without cache so error page skips reading", async () => {
+  for (const response of [
+    { body: { locale: null, state: "missing" } },
+    { body: { locale: null, state: "invalid" } },
+    { status: 403 },
+  ]) {
+    const { fetcher } = fakeFetch([response]);
+    const applied = [];
+    const persisted = [];
+    await syncStartupLocale({
+      fetcher,
+      cached: null,
+      active: () => true,
+      apply: (locale, confirmed) => applied.push([locale, confirmed]),
+      persist: (locale) => persisted.push(locale),
+      retryDelayMs: 0,
+    });
+    assert.deepEqual(applied, [["zh", true]]);
+    assert.deepEqual(persisted, []);
+  }
+
+  setSharedLocale("zh", { confirmed: false });
+  const release = claimLocaleRead();
+  const { fetcher, calls } = fakeFetch([{ body: { locale: null, state: "missing" } }]);
+  await syncStartupLocale({
+    fetcher,
+    cached: null,
+    active: () => true,
+    apply: (locale, confirmed) => setSharedLocale(locale, { confirmed }),
+    persist: () => undefined,
+    retryDelayMs: 0,
+  });
+  release();
+  assert.equal(isSharedLocaleConfirmed(), true);
+  assert.equal(needsLocaleRead(), false);
+  assert.equal(calls.length, 1);
+});
+
+test("an unnumbered PUT does not raise the committed choice watermark", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-prefs-unnumbered-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "preferences.json");
+  withPreferencesFile(t, file);
+
+  const future = Date.now() + 50_000_000;
+  assert.equal(await writeSavedLocale("zh", future - 1000), "zh");
+  t.mock.method(Date, "now", () => future + 5000);
+  assert.equal(await writeSavedLocale("en"), "en");
+  assert.equal(await writeSavedLocale("zh", future), "zh");
+  assert.equal(await readSavedLocale(), "zh");
+});
+
+test("a reopened window with carried unsaved locale shows notice without saving silently and retries explicitly", async () => {
+  const failures = [];
+  const pending = [];
+  const saved = [];
+  const saver = createPreferenceSaver(
+    async (locale) => {
+      saved.push(locale);
+      return true;
+    },
+    (unsaved) => failures.push(unsaved),
+    (unsaved, choice) => pending.push([unsaved, choice]),
+  );
+
+  saver.seedUnsaved("en");
+  assert.deepEqual(failures, ["en"]);
+  assert.deepEqual(saved, []);
+  assert.deepEqual(pending, []);
+
+  assert.equal(await saver.retry(), true);
+  assert.deepEqual(saved, ["en"]);
+  assert.deepEqual(failures.at(-1), null);
+  assert.deepEqual(pending.at(-1), [null, undefined]);
 });

@@ -10,12 +10,14 @@ import {
   createLocaleChoiceAllocator,
   createLocaleFlusher,
   createQuitCoordinator,
+  getPendingLocaleChannel,
   holdCloseForLocale,
   loadAbortedByUser,
   localeChoiceChannel,
   parseUrl,
   pendingLocaleChannel,
   readSavedLocaleFile,
+  resolveWindowLocale,
   rotateLog,
   saveLocaleOutcome,
   watchWindowVisibility,
@@ -237,6 +239,10 @@ const nextLocaleChoice = createLocaleChoiceAllocator();
 ipcMain.on(pendingLocaleChannel, (event, value) => {
   if (mainContents && event.sender === mainContents) localeFlusher.set(value);
 });
+ipcMain.on(getPendingLocaleChannel, (event) => {
+  event.returnValue =
+    mainContents && event.sender === mainContents ? localeFlusher.pending() : null;
+});
 ipcMain.on(localeChoiceChannel, (event, locale) => {
   if (!mainContents || event.sender !== mainContents || (locale !== "zh" && locale !== "en")) {
     event.returnValue = 0;
@@ -269,9 +275,12 @@ async function openWindow() {
     if (!worker) await startWorker();
     if (quitting || !worker?.origin) return;
     const { origin, desktopSession } = worker;
-    const savedLocale = await readSavedLocaleFile(
-      path.join(process.env.LUOPIAN_USER_DATA || app.getPath("userData"), "preferences.json"),
+    const { locale: savedLocale } = await resolveWindowLocale(localeFlusher, () =>
+      readSavedLocaleFile(
+        path.join(process.env.LUOPIAN_USER_DATA || app.getPath("userData"), "preferences.json"),
+      ),
     );
+    if (quitting || !worker?.origin) return;
     window = new BrowserWindow({
       width: 1100,
       height: 780,

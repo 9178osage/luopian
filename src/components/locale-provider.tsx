@@ -65,6 +65,16 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
+    const carried = isDesktop ? desktopWindowBridge()?.getPendingLocale?.() : null;
+    if (carried) {
+      userChanged.current = true;
+      setLocaleState(carried.locale);
+      setSharedLocale(carried.locale, { confirmed: true });
+      saver.seedUnsaved(carried.locale);
+      setReady(true);
+      return;
+    }
+
     let cached: Locale | null = null;
     try {
       const stored = localStorage.getItem(KEY);

@@ -8,7 +8,18 @@ import type { Locale } from "./i18n.ts";
 const PREFERENCES_FILENAME = "preferences.json";
 const flushPreferencesKey = Symbol.for("luopian.flushPreferences");
 
-let pendingWrite: Promise<unknown> = Promise.resolve();
+type WriteRequest = {
+  locale: Locale;
+  choice?: number;
+  resolve: (locale: Locale) => void;
+  reject: (error: unknown) => void;
+};
+
+let queuedWrites: WriteRequest[] = [];
+let activeDrain: Promise<void> | null = null;
+// Only writes that completed their atomic rename advance committed state.
+let committedChoice = 0;
+let committedLocale: Locale | null = null;
 
 function preferencesPath(): string | null {
   if (process.env.LUOPIAN_PREFERENCES_FILE) {
@@ -36,7 +47,14 @@ function preferencesPath(): string | null {
 }
 
 export async function flushPreferences() {
-  await pendingWrite.catch(() => undefined);
+  while (activeDrain) await activeDrain;
+}
+
+/** Resets in-memory writer state for isolated tests. */
+export function resetPreferencesState() {
+  queuedWrites = [];
+  committedChoice = 0;
+  committedLocale = null;
 }
 
 export type SavedPreferences =
@@ -87,56 +105,92 @@ export async function readSavedLocale(): Promise<Locale | null> {
   return saved.state === "saved" ? saved.locale : null;
 }
 
-let writeGeneration = 0;
-// The newest choice accepted in this service's lifetime, by when it was made.
-let acceptedChoice = 0;
-let acceptedLocale: Locale | null = null;
-
 /** A usable choice number: a positive safe integer, or undefined. */
 export function parseChoice(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+async function writeAtomically(locale: Locale): Promise<boolean> {
+  const file = preferencesPath();
+  if (!file) return false;
+  const dir = path.dirname(file);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temporary = path.join(dir, `${path.basename(file)}.${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, JSON.stringify({ schema: 1, locale }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    await rename(temporary, file);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => undefined);
+  }
+  return true;
+}
+
+function selectBatchWinner(batch: WriteRequest[]) {
+  let batchMaxChoice = committedChoice;
+  let winner: WriteRequest | null = null;
+  for (const entry of batch) {
+    if (entry.choice === undefined) {
+      winner = entry;
+      continue;
+    }
+    if (entry.choice < batchMaxChoice && (committedLocale !== null || winner !== null)) {
+      continue;
+    }
+    batchMaxChoice = Math.max(batchMaxChoice, entry.choice);
+    winner = entry;
+  }
+  return { winner, batchMaxChoice };
+}
+
+async function drainWrites() {
+  try {
+    while (queuedWrites.length > 0) {
+      const batch = queuedWrites.splice(0);
+      const { winner, batchMaxChoice } = selectBatchWinner(batch);
+      if (!winner) {
+        const current = committedLocale!;
+        for (const entry of batch) entry.resolve(current);
+        continue;
+      }
+      try {
+        const wrote = await writeAtomically(winner.locale);
+        if (wrote) {
+          committedLocale = winner.locale;
+          committedChoice = Math.max(committedChoice, batchMaxChoice);
+        }
+        const resolved = wrote ? committedLocale! : winner.locale;
+        for (const entry of batch) entry.resolve(resolved);
+      } catch (error) {
+        for (const entry of batch) entry.reject(error);
+      }
+    }
+  } finally {
+    activeDrain = null;
+  }
+}
+
 /**
- * Writes run one at a time in arrival order. A write that is still waiting when
- * a newer one arrives is skipped, so the file always ends with the last choice.
+ * Coalesces concurrent writes so only the newest waiting choice touches disk.
+ * Every caller in a coalesced batch waits for that disk write and shares its
+ * rejection on failure; committed state only advances after `rename` succeeds.
  *
- * `choice` numbers when the user made the choice (see nextChoice in
- * preferences-sync.ts); the page and the main process send the same number for
- * the same choice. A write for an older choice that arrives late changes
- * nothing and resolves with the newest accepted language. A write without a
- * number is always applied, as if made on arrival.
+ * `choice` numbers when the user made the choice; an older choice than the
+ * latest committed choice changes nothing and resolves with the committed
+ * language. An unnumbered write is applied on arrival without raising the
+ * committed choice watermark.
  */
 export async function writeSavedLocale(locale: Locale, choice?: number): Promise<Locale> {
-  if (choice !== undefined && choice < acceptedChoice && acceptedLocale !== null) {
-    await pendingWrite.catch(() => undefined);
-    return acceptedLocale;
+  if (choice !== undefined && choice < committedChoice && committedLocale !== null) {
+    await flushPreferences();
+    return committedLocale;
   }
-  acceptedChoice = Math.max(acceptedChoice, choice ?? Date.now());
-  acceptedLocale = locale;
-  const generation = ++writeGeneration;
-  const run = pendingWrite
-    .catch(() => undefined)
-    .then(async () => {
-      if (generation !== writeGeneration) return locale;
-      const file = preferencesPath();
-      if (!file) return locale;
-      const dir = path.dirname(file);
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      const temporary = path.join(dir, `${path.basename(file)}.${randomUUID()}.tmp`);
-      try {
-        await writeFile(temporary, JSON.stringify({ schema: 1, locale }), {
-          flag: "wx",
-          mode: 0o600,
-        });
-        await rename(temporary, file);
-      } finally {
-        await rm(temporary, { force: true }).catch(() => undefined);
-      }
-      return locale;
-    });
-  pendingWrite = run;
-  return run;
+  return new Promise<Locale>((resolve, reject) => {
+    queuedWrites.push({ locale, choice, resolve, reject });
+    activeDrain ??= Promise.resolve().then(drainWrites);
+  });
 }
 
 (globalThis as Record<symbol, unknown>)[flushPreferencesKey] = flushPreferences;

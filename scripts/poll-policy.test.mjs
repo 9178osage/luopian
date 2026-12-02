@@ -289,3 +289,38 @@ test("restore dedupe uses a monotonic clock when the wall clock rolls back", asy
   await new Promise((resolve) => setTimeout(resolve, RESTORE_DEDUPE_MS + 80));
   assert.deepEqual(started, [true, false]);
 });
+
+test("a poll finishing while already hidden owes a follow-up refresh when polling would continue", () => {
+  const { state, gate } = gateHarness();
+  assert.equal(gate.request(false), true);
+  assert.deepEqual(state.started, [false]);
+
+  // The window hides mid-flight after response arrival, so nextPollDelay uses hidden: false.
+  state.advance(10);
+  state.hidden = true;
+  const delay = nextPollDelay({
+    hidden: false,
+    offline: false,
+    retryDelay: 1000,
+    jobs: [{ status: "running" }],
+    pendingSync: false,
+  });
+  assert.equal(delay, ACTIVE_POLL_MS);
+  assert.equal(gate.onComplete(true), false);
+  assert.equal(gate.deferred(), true);
+
+  // Restoring quickly within the dedupe window still runs the owed refresh after the window ends.
+  state.advance(50);
+  state.hidden = false;
+  assert.equal(gate.restore(), false);
+  assert.equal(state.timers.size, 1);
+  state.advance(RESTORE_DEDUPE_MS - 60);
+  assert.deepEqual(state.started, [false, false]);
+  assert.equal(gate.deferred(), false);
+
+  // When nothing would continue polling, onComplete(false) leaves an un-owed state clean.
+  state.hidden = true;
+  assert.equal(gate.onComplete(false), false);
+  assert.equal(gate.deferred(), false);
+  gate.dispose();
+});

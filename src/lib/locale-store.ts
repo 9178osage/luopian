@@ -54,3 +54,11 @@ export function subscribeSharedLocale(listener: () => void) {
     listeners.delete(listener);
   };
 }
+
+/** Resets shared locale state to unconfirmed default for isolated tests. */
+export function resetSharedLocale() {
+  current = "zh";
+  confirmed = false;
+  readers = 0;
+  listeners.clear();
+}
