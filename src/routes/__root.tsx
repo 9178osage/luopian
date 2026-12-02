@@ -1,9 +1,13 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 
 import { LocaleProvider } from "@/components/locale-provider";
+import { parseLocale } from "@/lib/i18n";
 import appCss from "../styles.css?url";
 
 export const Route = createRootRoute({
+  validateSearch: (search: Record<string, unknown>) => ({
+    locale: parseLocale(search.locale),
+  }),
   head: () => ({
     meta: [
       { charSet: "utf-8" },
@@ -20,17 +24,22 @@ export const Route = createRootRoute({
       { rel: "stylesheet", href: appCss },
     ],
   }),
-  component: () => (
-    <html lang="zh-Hans" suppressHydrationWarning>
+  component: RootDocument,
+});
+
+function RootDocument() {
+  const { locale } = Route.useSearch();
+  return (
+    <html lang={locale === "en" ? "en" : "zh-Hans"} suppressHydrationWarning>
       <head>
         <HeadContent />
       </head>
       <body>
-        <LocaleProvider>
+        <LocaleProvider initialLocale={locale}>
           <Outlet />
         </LocaleProvider>
         <Scripts />
       </body>
     </html>
-  ),
-});
+  );
+}

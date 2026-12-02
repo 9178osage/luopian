@@ -11,6 +11,13 @@ export function parseUrl(value) {
   }
 }
 
+/** Local studio URL whose search value drives the first SSR and hydration render. */
+export function desktopWindowUrl(origin, locale) {
+  const url = new URL("/", origin);
+  url.searchParams.set("locale", locale === "en" ? "en" : "zh");
+  return url.href;
+}
+
 /** Reads a persisted desktop UI locale from `preferences.json` if valid. */
 export async function readSavedLocaleFile(file) {
   try {
@@ -51,16 +58,36 @@ const visibilityEvents = ["hide", "minimize", "restore", "show"];
  * keeps document.visibilityState "visible", so the page is told directly.
  * Returns a function that stops watching.
  */
-export function watchWindowVisibility(window, send) {
+export function watchWindowVisibility(window, send, application = null) {
   // Keep the webContents now: reading window.webContents after the window is
   // destroyed throws "Object has been destroyed".
   const contents = window.webContents;
+  let stopped = false;
+  let lastVisible = null;
+  const appHidden = () => {
+    try {
+      return application?.isHidden?.() === true;
+    } catch {
+      return false;
+    }
+  };
   const report = () => {
-    if (!window.isDestroyed()) send(window.isVisible() && !window.isMinimized());
+    if (stopped || window.isDestroyed()) return;
+    const visible = !appHidden() && window.isVisible() && !window.isMinimized();
+    if (visible === lastVisible) return;
+    lastVisible = visible;
+    send(visible);
   };
   for (const name of visibilityEvents) window.on(name, report);
   contents.on("did-finish-load", report);
-  let stopped = false;
+  const onAppTransition = () => {
+    // On macOS, the application-hidden flag can settle after the native
+    // resign notification. Re-check without duplicating an already sent state.
+    report();
+    queueMicrotask(report);
+  };
+  application?.on?.("did-resign-active", onAppTransition);
+  application?.on?.("did-become-active", onAppTransition);
   return () => {
     if (stopped) return;
     stopped = true;
@@ -68,6 +95,8 @@ export function watchWindowVisibility(window, send) {
       for (const name of visibilityEvents) window.off(name, report);
     }
     if (!contents.isDestroyed()) contents.off("did-finish-load", report);
+    application?.off?.("did-resign-active", onAppTransition);
+    application?.off?.("did-become-active", onAppTransition);
   };
 }
 

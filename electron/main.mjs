@@ -10,6 +10,7 @@ import {
   createLocaleChoiceAllocator,
   createLocaleFlusher,
   createQuitCoordinator,
+  desktopWindowUrl,
   getPendingLocaleChannel,
   holdCloseForLocale,
   loadAbortedByUser,
@@ -302,9 +303,13 @@ async function openWindow() {
     mainWindow = window;
     const contents = window.webContents;
     mainContents = contents;
-    const unwatch = watchWindowVisibility(window, (visible) => {
-      if (!contents.isDestroyed()) contents.send(windowVisibilityChannel, visible);
-    });
+    const unwatch = watchWindowVisibility(
+      window,
+      (visible) => {
+        if (!contents.isDestroyed()) contents.send(windowVisibilityChannel, visible);
+      },
+      app,
+    );
     closeGate = holdCloseForLocale(window, localeFlusher);
     mainCloseGate = closeGate;
     window.once("closed", () => {
@@ -326,7 +331,7 @@ async function openWindow() {
         if (eventName === "will-navigate") openExternal(event.url);
       });
     }
-    await window.loadURL(`${origin}/`);
+    await window.loadURL(desktopWindowUrl(origin, savedLocale));
   } catch (error) {
     // Closing the window or quitting while the page loads aborts the load.
     // Service start, bundle and window creation errors still show the failure.

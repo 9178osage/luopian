@@ -882,9 +882,12 @@ test("coalesced writes wait for disk rename, share write failures, and never com
   assert.equal(r3.status, "rejected");
   assert.equal(r3.reason?.code, "EIO");
 
-  // Failed rename must not commit "en" or baseChoice+3; an earlier retry still keeps/writes "zh".
-  assert.equal(await writeSavedLocale("zh", baseChoice), "zh");
-  assert.equal(await readSavedLocale(), "zh");
+  // The failed baseChoice+3 rename must not advance the watermark past the
+  // successful baseChoice+1 write. A choice between them must still win.
+  mocked.mock.restore();
+  syncBuiltinESMExports();
+  assert.equal(await writeSavedLocale("en", baseChoice + 2), "en");
+  assert.equal(await readSavedLocale(), "en");
 });
 
 test("fresh install and invalid server state confirm default zh without cache so error page skips reading", async () => {

@@ -45,8 +45,14 @@ function allocateLocaleChoice(locale: Locale) {
     : nextChoice();
 }
 
-export function LocaleProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocaleState] = useState<Locale>("zh");
+export function LocaleProvider({
+  children,
+  initialLocale = "zh",
+}: {
+  children: ReactNode;
+  initialLocale?: Locale;
+}) {
+  const [locale, setLocaleState] = useState<Locale>(initialLocale);
   const [ready, setReady] = useState(false);
   const [unsavedLocale, setUnsavedLocale] = useState<Locale | null>(null);
   const userChanged = useRef(false);

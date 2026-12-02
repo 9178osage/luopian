@@ -10,6 +10,7 @@ import {
   createLocaleChoiceAllocator,
   createLocaleFlusher,
   createQuitCoordinator,
+  desktopWindowUrl,
   getPendingLocaleChannel,
   holdCloseForLocale,
   loadAbortedByUser,
@@ -32,6 +33,17 @@ import {
 test("malformed URLs from the window are ignored instead of throwing", () => {
   assert.equal(parseUrl("http://127.0.0.1:18080/api/jobs")?.origin, "http://127.0.0.1:18080");
   for (const value of ["http://[", "", "not a url", undefined]) assert.equal(parseUrl(value), null);
+});
+
+test("desktop first paint carries the main-process locale in the page URL", () => {
+  assert.equal(
+    desktopWindowUrl("http://127.0.0.1:18080", "en"),
+    "http://127.0.0.1:18080/?locale=en",
+  );
+  assert.equal(
+    desktopWindowUrl("http://127.0.0.1:18080/old", null),
+    "http://127.0.0.1:18080/?locale=zh",
+  );
 });
 
 test("the service log keeps one previous file once it grows past the limit", async (t) => {
@@ -134,8 +146,11 @@ test("closing, reopening and quitting never touch a destroyed window", async () 
 
 test("the main process reports when the native window is hidden or minimized", () => {
   const window = fakeWindow();
+  const app = new EventEmitter();
+  app.hidden = false;
+  app.isHidden = () => app.hidden;
   const sent = [];
-  const stop = watchWindowVisibility(window, (visible) => sent.push(visible));
+  const stop = watchWindowVisibility(window, (visible) => sent.push(visible), app);
   window.webContents.emit("did-finish-load");
   window.minimized = true;
   window.emit("minimize");
@@ -145,12 +160,22 @@ test("the main process reports when the native window is hidden or minimized", (
   window.emit("hide");
   window.visible = true;
   window.emit("show");
-  assert.deepEqual(sent, [true, false, true, false, true]);
+  app.hidden = true;
+  app.emit("did-resign-active");
+  window.emit("show");
+  app.hidden = false;
+  app.emit("did-become-active");
+  app.emit("did-become-active");
+  assert.deepEqual(sent, [true, false, true, false, true, false, true]);
   stop();
   window.emit("hide");
-  assert.equal(sent.length, 5);
+  app.emit("did-resign-active");
+  assert.equal(sent.length, 7);
   assert.equal(
-    window.listenerCount("hide") + window.webContents.listenerCount("did-finish-load"),
+    window.listenerCount("hide") +
+      window.webContents.listenerCount("did-finish-load") +
+      app.listenerCount("did-resign-active") +
+      app.listenerCount("did-become-active"),
     0,
   );
 });
