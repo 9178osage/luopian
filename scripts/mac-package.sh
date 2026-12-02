@@ -41,6 +41,7 @@ electron-builder --mac dmg dir "$@" "-c.directories.output=$stage" --publish nev
 for app in "$stage"/mac*/落片.app; do
   node scripts/desktop-bundle-check.mjs "$app/Contents/Resources/luopian"
   codesign --verify --deep --strict "$app"
+  node scripts/packaged-runtime-check.mjs "$app"
   if [ "$mode" = release ]; then
     xcrun stapler validate "$app"
     spctl --assess --type execute "$app"

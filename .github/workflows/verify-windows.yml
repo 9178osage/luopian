@@ -25,6 +25,8 @@ jobs:
       - run: npm run dist:win -- --publish never
       - name: Check the packaged runtime
         run: node scripts/desktop-bundle-check.mjs release/win-unpacked/resources/luopian
+      - name: Check the packaged Windows app and service
+        run: node scripts/packaged-runtime-check.mjs release/win-unpacked
       # npm test runs before the build, so the desktop API test skips there. Run it
       # again against the fresh dist/desktop, where a missing build is a failure.
       - name: Test the desktop preferences API
