@@ -5,6 +5,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { normalizeAsarEntries } from "./packaged-runtime-check.mjs";
+
 test("Electron Builder overrides keep the APIs used for universal apps and file matching", async () => {
   const universalEntry = fileURLToPath(import.meta.resolve("@electron/universal"));
   const universalPackage = JSON.parse(
@@ -26,4 +28,12 @@ test("Electron Builder overrides keep the APIs used for universal apps and file 
     true,
   );
   assert.equal(minimatch("Contents/Resources/app.asar", "**/*.asar", { matchBase: true }), true);
+});
+
+test("packaged ASAR entries normalize the Windows path separator", () => {
+  assert.deepEqual(normalizeAsarEntries(["\\main.mjs", "server-worker.mjs", "/preload.cjs"]), [
+    "/main.mjs",
+    "/server-worker.mjs",
+    "/preload.cjs",
+  ]);
 });

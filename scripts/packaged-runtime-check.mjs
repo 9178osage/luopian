@@ -16,6 +16,10 @@ const requiredAsarFiles = [
   "/server-worker.mjs",
 ];
 
+export function normalizeAsarEntries(entries) {
+  return entries.map((entry) => `/${String(entry).replaceAll("\\", "/").replace(/^\/+/, "")}`);
+}
+
 async function executableIn(directory) {
   const entries = await readdir(directory, { withFileTypes: true });
   const files = entries.filter((entry) => entry.isFile());
@@ -137,7 +141,7 @@ export async function checkPackagedRuntime(packagePath) {
   const { executable, resources } = await resolvePackagedLayout(packagePath);
   await requireFile(executable);
   const asar = path.join(resources, "app.asar");
-  const entries = new Set(await listPackage(asar));
+  const entries = new Set(normalizeAsarEntries(await listPackage(asar)));
   for (const file of requiredAsarFiles) {
     if (!entries.has(file)) throw new Error(`The packaged ASAR is missing ${file}.`);
   }
