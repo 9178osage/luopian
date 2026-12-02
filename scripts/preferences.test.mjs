@@ -37,6 +37,7 @@ import {
   resetChoiceCounter,
   syncStartupLocale,
   takeOverLocaleRead,
+  withLocaleSearch,
 } from "../src/lib/preferences-sync.ts";
 
 const repoRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -964,4 +965,11 @@ test("a reopened window with carried unsaved locale shows notice without saving 
   assert.deepEqual(saved, ["en"]);
   assert.deepEqual(failures.at(-1), null);
   assert.deepEqual(pending.at(-1), [null, undefined]);
+});
+
+test("language changes replace only the locale root search value", () => {
+  assert.deepEqual(withLocaleSearch({ locale: "en", source: "dock" }, "zh"), {
+    locale: "zh",
+    source: "dock",
+  });
 });

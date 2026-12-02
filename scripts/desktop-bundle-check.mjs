@@ -52,15 +52,36 @@ export async function checkDesktopBundle(runtimeDir) {
       signal: AbortSignal.timeout(15_000),
     });
     const html = await response.text();
+    const englishResponse = await fetch(`${origin}/?locale=en`, {
+      headers: { "X-Luopian-Desktop": token },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const englishHtml = await englishResponse.text();
     const problems = [];
     if (!response.ok) problems.push(`The start page returned HTTP ${response.status}.`);
-    const csp = response.headers.get("content-security-policy") ?? "";
-    if (!/(?:^|;)\s*script-src\s/.test(csp)) problems.push("The start page has no script CSP.");
-    for (const source of externalScripts(html, origin)) {
-      problems.push(`The start page loads an external script: ${source}`);
+    for (const [label, pageResponse, document] of [
+      ["start", response, html],
+      ["English start", englishResponse, englishHtml],
+    ]) {
+      const csp = pageResponse.headers.get("content-security-policy") ?? "";
+      if (!/(?:^|;)\s*script-src\s/.test(csp))
+        problems.push(`The ${label} page has no script CSP.`);
+      for (const source of externalScripts(document, origin)) {
+        problems.push(`The ${label} page loads an external script: ${source}`);
+      }
+      if (/grok-app-builder/i.test(document))
+        problems.push(`The ${label} page references the app builder.`);
+      if (!/<script\b/i.test(document))
+        problems.push(`The ${label} page has no application script.`);
     }
-    if (/grok-app-builder/i.test(html)) problems.push("The start page references the app builder.");
-    if (!/<script\b/i.test(html)) problems.push("The start page has no application script.");
+    if (!englishResponse.ok) {
+      problems.push(`The English start page returned HTTP ${englishResponse.status}.`);
+    } else {
+      if (!/<html\b[^>]*\blang=["']en["']/i.test(englishHtml))
+        problems.push("The English start page has the wrong document language.");
+      if (!/<title>Luopian<\/title>/i.test(englishHtml))
+        problems.push("The English start page has the wrong title.");
+    }
     return problems;
   } finally {
     if (child.exitCode === null && child.signalCode === null) {

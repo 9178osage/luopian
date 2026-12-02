@@ -1,4 +1,5 @@
 import {
+  useCallback,
   createContext,
   useContext,
   useEffect,
@@ -7,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useNavigate } from "@tanstack/react-router";
 
 import { copy, type Locale } from "@/lib/i18n";
 import { claimLocaleRead, setSharedLocale } from "@/lib/locale-store";
@@ -16,6 +18,7 @@ import {
   nextChoice,
   putLocale,
   syncStartupLocale,
+  withLocaleSearch,
 } from "@/lib/preferences-sync";
 
 const KEY = "luopian.lang";
@@ -56,6 +59,20 @@ export function LocaleProvider({
   const [ready, setReady] = useState(false);
   const [unsavedLocale, setUnsavedLocale] = useState<Locale | null>(null);
   const userChanged = useRef(false);
+  const navigate = useNavigate();
+  const syncLocaleSearch = useCallback(
+    (next: Locale) => {
+      if (isDesktop) {
+        void navigate({
+          to: ".",
+          search: (current) => withLocaleSearch(current, next),
+          hash: true,
+          replace: true,
+        });
+      }
+    },
+    [navigate],
+  );
   const saver = useMemo(
     () =>
       createPreferenceSaver(
@@ -75,6 +92,7 @@ export function LocaleProvider({
     if (carried) {
       userChanged.current = true;
       setLocaleState(carried.locale);
+      syncLocaleSearch(carried.locale);
       setSharedLocale(carried.locale, { confirmed: true });
       saver.seedUnsaved(carried.locale);
       setReady(true);
@@ -106,6 +124,7 @@ export function LocaleProvider({
       active: () => !controller.signal.aborted && !userChanged.current,
       apply: (next, confirmed) => {
         setLocaleState(next);
+        syncLocaleSearch(next);
         setSharedLocale(next, { confirmed });
         setReady(true);
       },
@@ -123,7 +142,7 @@ export function LocaleProvider({
       controller.abort();
       releaseRead();
     };
-  }, [saver]);
+  }, [saver, syncLocaleSearch]);
 
   useEffect(() => {
     if (!ready) return;
@@ -140,6 +159,7 @@ export function LocaleProvider({
   function setLocale(next: Locale) {
     userChanged.current = true;
     setLocaleState(next);
+    syncLocaleSearch(next);
     setSharedLocale(next, { confirmed: true });
     setReady(true);
     if (isDesktop) void saver.choose(next);

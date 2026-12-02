@@ -26,15 +26,16 @@ test("finds scripts served from another origin", () => {
   ]);
 });
 
-async function bundle(t, page) {
+async function bundle(t, page, englishPage = page) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-bundle-test-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await mkdir(path.join(directory, "server"));
   await writeFile(
     path.join(directory, "server", "index.mjs"),
-    `export async function middleware(_request, response) {
+    `export async function middleware(request, response) {
   response.setHeader("content-type", "text/html");
-  response.end(${JSON.stringify(page)});
+  const url = new URL(request.url, "http://" + request.headers.host);
+  response.end(url.searchParams.get("locale") === "en" ? ${JSON.stringify(englishPage)} : ${JSON.stringify(page)});
 }
 `,
   );
@@ -48,6 +49,7 @@ test(
     const directory = await bundle(
       t,
       '<html><script type="module" src="/assets/app.js"></script></html>',
+      '<html lang="en"><head><title>Luopian</title></head><script type="module" src="/assets/app.js"></script></html>',
     );
     assert.deepEqual(await checkDesktopBundle(directory), []);
     // Run from the command line, as CI does, so a skipped check cannot pass silently.
@@ -63,10 +65,24 @@ test("rejects a runtime that loads a remote script", { timeout: 20000 }, async (
   const directory = await bundle(
     t,
     '<html><script src="https://grok.com/grok-app-builder/extensions.js"></script></html>',
+    '<html lang="en"><head><title>Luopian</title></head><script src="https://grok.com/grok-app-builder/extensions.js"></script></html>',
   );
   const problems = await checkDesktopBundle(directory);
   assert.ok(
     problems.some((problem) => problem.includes("external script")),
+    problems.join("\n"),
+  );
+});
+
+test("rejects an external script only on the English start page", { timeout: 20000 }, async (t) => {
+  const directory = await bundle(
+    t,
+    '<html><script type="module" src="/assets/app.js"></script></html>',
+    '<html lang="en"><head><title>Luopian</title></head><script src="https://cdn.example.com/en.js"></script></html>',
+  );
+  const problems = await checkDesktopBundle(directory);
+  assert.ok(
+    problems.some((problem) => problem.includes("English start") && problem.includes("external")),
     problems.join("\n"),
   );
 });

@@ -25,6 +25,11 @@ function isLocale(value: unknown): value is Locale {
   return value === "zh" || value === "en";
 }
 
+/** Root search state used to keep reload SSR in the same language as the UI. */
+export function withLocaleSearch<T extends Record<string, unknown>>(search: T, locale: Locale) {
+  return { ...search, locale };
+}
+
 export async function fetchSavedLocale(
   fetcher: Fetcher,
   signal?: AbortSignal,

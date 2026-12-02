@@ -51,7 +51,24 @@ export async function rotateLog(file, limit) {
 
 /** IPC channel for the native window's visibility; preload.cjs uses the same name. */
 export const windowVisibilityChannel = "luopian:window-visibility";
+/** IPC channel read synchronously by each new preload document. */
+export const getWindowVisibilityChannel = "luopian:get-window-visibility";
 const visibilityEvents = ["hide", "minimize", "restore", "show"];
+
+/** Current native visibility, including macOS's application-wide hidden state. */
+export function windowIsVisible(window, application = null) {
+  if (!window) return false;
+  try {
+    return (
+      !window.isDestroyed() &&
+      application?.isHidden?.() !== true &&
+      window.isVisible() &&
+      !window.isMinimized()
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Reports whether a BrowserWindow can be seen. A hidden or minimized window
@@ -64,22 +81,18 @@ export function watchWindowVisibility(window, send, application = null) {
   const contents = window.webContents;
   let stopped = false;
   let lastVisible = null;
-  const appHidden = () => {
-    try {
-      return application?.isHidden?.() === true;
-    } catch {
-      return false;
-    }
-  };
-  const report = () => {
+  const report = (force = false) => {
     if (stopped || window.isDestroyed()) return;
-    const visible = !appHidden() && window.isVisible() && !window.isMinimized();
-    if (visible === lastVisible) return;
+    const visible = windowIsVisible(window, application);
+    if (!force && visible === lastVisible) return;
     lastVisible = visible;
     send(visible);
   };
-  for (const name of visibilityEvents) window.on(name, report);
-  contents.on("did-finish-load", report);
+  const onWindowTransition = () => report();
+  const onDocumentReady = () => report(true);
+  for (const name of visibilityEvents) window.on(name, onWindowTransition);
+  contents.on("did-finish-load", onWindowTransition);
+  contents.on("dom-ready", onDocumentReady);
   const onAppTransition = () => {
     // On macOS, the application-hidden flag can settle after the native
     // resign notification. Re-check without duplicating an already sent state.
@@ -92,9 +105,12 @@ export function watchWindowVisibility(window, send, application = null) {
     if (stopped) return;
     stopped = true;
     if (!window.isDestroyed()) {
-      for (const name of visibilityEvents) window.off(name, report);
+      for (const name of visibilityEvents) window.off(name, onWindowTransition);
     }
-    if (!contents.isDestroyed()) contents.off("did-finish-load", report);
+    if (!contents.isDestroyed()) {
+      contents.off("did-finish-load", onWindowTransition);
+      contents.off("dom-ready", onDocumentReady);
+    }
     application?.off?.("did-resign-active", onAppTransition);
     application?.off?.("did-become-active", onAppTransition);
   };

@@ -4,7 +4,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 const channel = "luopian:window-visibility";
-let visible = true;
+let visible = ipcRenderer.sendSync("luopian:get-window-visibility") === true;
 const listeners = new Set();
 
 ipcRenderer.on(channel, (_event, value) => {

@@ -12,6 +12,7 @@ import {
   createQuitCoordinator,
   desktopWindowUrl,
   getPendingLocaleChannel,
+  getWindowVisibilityChannel,
   holdCloseForLocale,
   loadAbortedByUser,
   localeChoiceChannel,
@@ -163,17 +164,19 @@ test("the main process reports when the native window is hidden or minimized", (
   app.hidden = true;
   app.emit("did-resign-active");
   window.emit("show");
+  window.webContents.emit("dom-ready");
   app.hidden = false;
   app.emit("did-become-active");
   app.emit("did-become-active");
-  assert.deepEqual(sent, [true, false, true, false, true, false, true]);
+  assert.deepEqual(sent, [true, false, true, false, true, false, false, true]);
   stop();
   window.emit("hide");
   app.emit("did-resign-active");
-  assert.equal(sent.length, 7);
+  assert.equal(sent.length, 8);
   assert.equal(
     window.listenerCount("hide") +
       window.webContents.listenerCount("did-finish-load") +
+      window.webContents.listenerCount("dom-ready") +
       app.listenerCount("did-resign-active") +
       app.listenerCount("did-become-active"),
     0,
@@ -183,8 +186,10 @@ test("the main process reports when the native window is hidden or minimized", (
 test("the preload forwards window visibility to the page", async () => {
   const exposed = {};
   const ipc = new EventEmitter();
+  const initialVisible = false;
   let carriedPending = { locale: "en", choice: 42 };
   ipc.sendSync = (name, locale) => {
+    if (name === getWindowVisibilityChannel) return initialVisible;
     if (name === getPendingLocaleChannel) return carriedPending;
     assert.equal(name, localeChoiceChannel);
     assert.equal(locale, "en");
@@ -202,7 +207,7 @@ test("the preload forwards window visibility to the page", async () => {
   });
   const bridge = desktopWindowBridge(exposed);
   assert.ok(bridge);
-  assert.equal(bridge.isWindowVisible(), true);
+  assert.equal(bridge.isWindowVisible(), false);
   assert.deepEqual(JSON.parse(JSON.stringify(bridge.getPendingLocale())), {
     locale: "en",
     choice: 42,
@@ -213,14 +218,14 @@ test("the preload forwards window visibility to the page", async () => {
   }
   const seen = [];
   const stop = bridge.onWindowVisibility((visible) => seen.push(visible));
-  ipc.emit(windowVisibilityChannel, {}, false);
-  assert.equal(bridge.isWindowVisible(), false);
-  // The page treats a minimized window like a hidden tab and stops polling.
-  assert.equal(isPageHidden({ visibilityState: "visible" }, bridge), true);
   ipc.emit(windowVisibilityChannel, {}, true);
-  stop();
+  assert.equal(bridge.isWindowVisible(), true);
+  // The page treats a minimized window like a hidden tab and stops polling.
+  assert.equal(isPageHidden({ visibilityState: "visible" }, bridge), false);
   ipc.emit(windowVisibilityChannel, {}, false);
-  assert.deepEqual(seen, [false, true]);
+  stop();
+  ipc.emit(windowVisibilityChannel, {}, true);
+  assert.deepEqual(seen, [true, false]);
   assert.equal(bridge.onWindowVisibility("not a function")(), undefined);
 
   // The unsaved language goes to the main process with the number of that choice.
