@@ -5,9 +5,11 @@
   "type": "module",
   "overrides": {
     "cross-spawn": "7.1.0",
-    "nf3": "0.3.17"
+    "nf3": "0.3.17",
+    "tar": "8.0.2"
   },
   "scripts": {
+    "postinstall": "node scripts/patch-node-gyp-tar8.mjs",
     "dev": "vite dev --host 127.0.0.1 --port 8080",
     "build": "vite build",
     "build:desktop": "vite build --mode desktop",
