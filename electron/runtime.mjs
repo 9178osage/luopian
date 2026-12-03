@@ -170,6 +170,39 @@ export function localeSaveTimeoutMs(remaining) {
 }
 
 /**
+ * The exact locale flusher used by Electron main. Keeping the request callback
+ * here makes close-time retry tests exercise production wiring instead of a
+ * separately reconstructed PUT.
+ */
+export function createDesktopLocaleFlusher({
+  getWorker,
+  fetcher = fetch,
+  timeoutMs,
+  retryDelayMs,
+  now,
+}) {
+  return createLocaleFlusher({
+    timeoutMs,
+    retryDelayMs,
+    now,
+    put: async (locale, choice, remaining) => {
+      const worker = getWorker();
+      if (!worker?.origin || worker.stopped) return "rejected";
+      const response = await fetcher(`${worker.origin}/api/preferences`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "X-Luopian-Desktop": worker.token,
+        },
+        body: JSON.stringify({ locale, choice }),
+        signal: AbortSignal.timeout(localeSaveTimeoutMs(remaining)),
+      });
+      return saveLocaleOutcome(response, locale);
+    },
+  });
+}
+
+/**
  * Resolves initial window locale when opening or reopening a window. Any
  * still-unsaved pending choice is flushed before reading disk; if flushing
  * still fails, keeps that pending choice instead of loading stale disk state.

@@ -8,21 +8,19 @@ import { fileURLToPath } from "node:url";
 
 import {
   createLocaleChoiceAllocator,
-  createLocaleFlusher,
+  createDesktopLocaleFlusher,
   createQuitCoordinator,
   desktopWindowUrl,
   getWindowVisibilityChannel,
   getPendingLocaleChannel,
   holdCloseForLocale,
   loadAbortedByUser,
-  localeSaveTimeoutMs,
   localeChoiceChannel,
   parseUrl,
   pendingLocaleChannel,
   readSavedLocaleFile,
   resolveWindowLocale,
   rotateLog,
-  saveLocaleOutcome,
   watchWindowVisibility,
   windowIsVisible,
   windowVisibilityChannel,
@@ -225,18 +223,8 @@ function stopWorker() {
 
 // The newest language the page has not confirmed saving. It is sent through the
 // local service before the window closes or the app quits.
-const localeFlusher = createLocaleFlusher({
-  put: async (locale, choice, timeoutMs) => {
-    if (!worker?.origin || worker.stopped) return "rejected";
-    const response = await fetch(`${worker.origin}/api/preferences`, {
-      method: "PUT",
-      headers: { "content-type": "application/json", "X-Luopian-Desktop": worker.token },
-      // The same choice number as the page's own request, so a late older one loses.
-      body: JSON.stringify({ locale, choice }),
-      signal: AbortSignal.timeout(localeSaveTimeoutMs(timeoutMs)),
-    });
-    return saveLocaleOutcome(response, locale);
-  },
+const localeFlusher = createDesktopLocaleFlusher({
+  getWorker: () => worker,
 });
 const nextLocaleChoice = createLocaleChoiceAllocator();
 
