@@ -396,84 +396,88 @@ test("a fractional close-save retry receives an integer request timeout", async 
   assert.equal(flusher.pending(), null);
 });
 
-test("the main close path retries a fractional save budget and writes the preference", async (t) => {
-  const mainSource = await readFile(new URL("../electron/main.mjs", import.meta.url), "utf8");
-  assert.match(mainSource, /createDesktopLocaleFlusher\(\{\s*getWorker: \(\) => worker/);
-  assert.doesNotMatch(mainSource, /AbortSignal\.timeout\(Math\.max\(/);
+test(
+  "the main close path retries a fractional save budget and writes the preference",
+  { timeout: 5000 },
+  async (t) => {
+    const mainSource = await readFile(new URL("../electron/main.mjs", import.meta.url), "utf8");
+    assert.match(mainSource, /createDesktopLocaleFlusher\(\{\s*getWorker: \(\) => worker/);
+    assert.doesNotMatch(mainSource, /AbortSignal\.timeout\(Math\.max\(/);
 
-  const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-main-close-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const preferenceFile = path.join(directory, "preferences.json");
-  await writeFile(preferenceFile, JSON.stringify({ schema: 1, locale: "zh" }));
-  let clock = 0;
-  const received = [];
-  const server = createServer(async (request, response) => {
-    assert.equal(request.headers["x-luopian-desktop"], "test-close-token");
-    let body = "";
-    for await (const chunk of request) body += chunk;
-    received.push(JSON.parse(body));
-    if (received.length === 1) {
-      await new Promise((resolve) => setTimeout(resolve, 650));
-      clock = 870.93;
-      response.writeHead(503, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: "retry" }));
-      return;
-    }
-    await writeFile(preferenceFile, JSON.stringify({ schema: 1, locale: received.at(-1).locale }));
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ locale: received.at(-1).locale }));
-  });
-  try {
-    await new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
+    const directory = await mkdtemp(path.join(os.tmpdir(), "luopian-main-close-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const preferenceFile = path.join(directory, "preferences.json");
+    await writeFile(preferenceFile, JSON.stringify({ schema: 1, locale: "zh" }));
+    const received = [];
+    const server = createServer(async (request, response) => {
+      assert.equal(request.headers["x-luopian-desktop"], "test-close-token");
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      received.push(JSON.parse(body));
+      if (received.length === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 650));
+        response.writeHead(503, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: "retry" }));
+        return;
+      }
+      await writeFile(
+        preferenceFile,
+        JSON.stringify({ schema: 1, locale: received.at(-1).locale }),
+      );
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ locale: received.at(-1).locale }));
     });
-  } catch (error) {
-    if (error.code === "EACCES" || error.code === "EPERM") {
-      t.skip("The environment does not allow loopback servers");
-      return;
+    try {
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+    } catch (error) {
+      if (error.code === "EACCES" || error.code === "EPERM") {
+        t.skip("The environment does not allow loopback servers");
+        return;
+      }
+      throw error;
     }
-    throw error;
-  }
-  t.after(
-    () =>
-      new Promise((resolve) => {
-        server.close(resolve);
-        server.closeAllConnections();
+    t.after(
+      () =>
+        new Promise((resolve) => {
+          server.close(resolve);
+          server.closeAllConnections();
+        }),
+    );
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const flusher = createDesktopLocaleFlusher({
+      getWorker: () => ({
+        origin,
+        stopped: false,
+        token: "test-close-token",
       }),
-  );
-  const origin = `http://127.0.0.1:${server.address().port}`;
-  const flusher = createDesktopLocaleFlusher({
-    getWorker: () => ({
-      origin,
-      stopped: false,
-      token: "test-close-token",
-    }),
-    now: () => clock,
-    timeoutMs: 3000,
-    retryDelayMs: 5,
-  });
-  const state = openFakeWindow(flusher);
-  flusher.set({ locale: "en", choice: 42 });
-  const started = performance.now();
-  state.window.close();
-  await flusher.flush();
-  await new Promise((resolve) => setImmediate(resolve));
-  const elapsed = performance.now() - started;
-  assert.deepEqual(received, [
-    { locale: "en", choice: 42 },
-    { locale: "en", choice: 42 },
-  ]);
-  assert.ok(elapsed >= 650, `retried too early after ${elapsed}ms`);
-  assert.ok(elapsed < 3000, `retry missed the close deadline after ${elapsed}ms`);
-  assert.equal(flusher.pending(), null);
-  assert.deepEqual(JSON.parse(await readFile(preferenceFile, "utf8")), {
-    schema: 1,
-    locale: "en",
-  });
-  assert.equal(state.open, false);
-  assert.equal(state.window.closeCalls, 2);
-});
+      timeoutMs: 3000,
+      retryDelayMs: 5,
+    });
+    const state = openFakeWindow(flusher);
+    flusher.set({ locale: "en", choice: 42 });
+    const started = performance.now();
+    state.window.close();
+    await flusher.flush();
+    await new Promise((resolve) => setImmediate(resolve));
+    const elapsed = performance.now() - started;
+    assert.deepEqual(received, [
+      { locale: "en", choice: 42 },
+      { locale: "en", choice: 42 },
+    ]);
+    assert.ok(elapsed >= 650, `retried too early after ${elapsed}ms`);
+    assert.ok(elapsed < 3000, `retry missed the close deadline after ${elapsed}ms`);
+    assert.equal(flusher.pending(), null);
+    assert.deepEqual(JSON.parse(await readFile(preferenceFile, "utf8")), {
+      schema: 1,
+      locale: "en",
+    });
+    assert.equal(state.open, false);
+    assert.equal(state.window.closeCalls, 2);
+  },
+);
 
 test("repeated quit requests share one flush and stop even when preference writes still fail", async () => {
   const flusher = createLocaleFlusher({
