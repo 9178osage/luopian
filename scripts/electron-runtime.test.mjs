@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -11,6 +12,7 @@ import {
   createLocaleFlusher,
   createQuitCoordinator,
   desktopWindowUrl,
+  localeSaveTimeoutMs,
   getPendingLocaleChannel,
   getWindowVisibilityChannel,
   holdCloseForLocale,
@@ -363,6 +365,99 @@ test("the close deadline is fixed once and shared by later choices and retries",
   assert.deepEqual(sent, ["en", "zh"]);
   // Two 200 ms saves, but one 300 ms budget: the second gets only what is left.
   assert.ok(elapsed < 380, `took ${elapsed} ms`);
+});
+
+test("a fractional close-save retry receives an integer request timeout", async () => {
+  let now = 0;
+  const timeouts = [];
+  let attempts = 0;
+  const flusher = createLocaleFlusher({
+    now: () => now,
+    timeoutMs: 3000,
+    retryDelayMs: 0,
+    put: async (_locale, _choice, remaining) => {
+      const timeout = localeSaveTimeoutMs(remaining);
+      timeouts.push(timeout);
+      assert.doesNotThrow(() => AbortSignal.timeout(timeout));
+      attempts++;
+      if (attempts === 1) {
+        now += 650.07;
+        return "retry";
+      }
+      return "saved";
+    },
+  });
+  flusher.set({ locale: "en", choice: 1 });
+  await flusher.flush();
+  assert.equal(attempts, 2);
+  assert.deepEqual(timeouts, [2500, 2350]);
+  assert.equal(localeSaveTimeoutMs(2129.07), 2130);
+  assert.equal(flusher.pending(), null);
+});
+
+test("a fractional close-save retry reaches the service after a 503", async (t) => {
+  const received = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    received.push(JSON.parse(body));
+    if (received.length === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      response.writeHead(503, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "retry" }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ locale: received.at(-1).locale }));
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+  } catch (error) {
+    if (error.code === "EACCES" || error.code === "EPERM") {
+      t.skip("The environment does not allow loopback servers");
+      return;
+    }
+    throw error;
+  }
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      }),
+  );
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let attempts = 0;
+  const flusher = createLocaleFlusher({
+    timeoutMs: 3000,
+    retryDelayMs: 5,
+    put: async (locale, choice, remaining) => {
+      attempts++;
+      const budget = attempts === 2 ? 2129.07 : remaining;
+      const response = await fetch(`${origin}/api/preferences`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ locale, choice }),
+        signal: AbortSignal.timeout(localeSaveTimeoutMs(budget)),
+      });
+      return saveLocaleOutcome(response, locale);
+    },
+  });
+
+  flusher.set({ locale: "en", choice: 42 });
+  const started = performance.now();
+  await flusher.flush();
+  const elapsed = performance.now() - started;
+  assert.deepEqual(received, [
+    { locale: "en", choice: 42 },
+    { locale: "en", choice: 42 },
+  ]);
+  assert.ok(elapsed >= 650, `retried too early after ${elapsed}ms`);
+  assert.ok(elapsed < 3000, `retry missed the close deadline after ${elapsed}ms`);
+  assert.equal(flusher.pending(), null);
 });
 
 test("repeated quit requests share one flush and stop even when preference writes still fail", async () => {

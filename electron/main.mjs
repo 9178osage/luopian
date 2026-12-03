@@ -15,6 +15,7 @@ import {
   getPendingLocaleChannel,
   holdCloseForLocale,
   loadAbortedByUser,
+  localeSaveTimeoutMs,
   localeChoiceChannel,
   parseUrl,
   pendingLocaleChannel,
@@ -232,7 +233,7 @@ const localeFlusher = createLocaleFlusher({
       headers: { "content-type": "application/json", "X-Luopian-Desktop": worker.token },
       // The same choice number as the page's own request, so a late older one loses.
       body: JSON.stringify({ locale, choice }),
-      signal: AbortSignal.timeout(Math.max(1, Math.min(2500, timeoutMs))),
+      signal: AbortSignal.timeout(localeSaveTimeoutMs(timeoutMs)),
     });
     return saveLocaleOutcome(response, locale);
   },

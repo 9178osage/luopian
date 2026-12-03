@@ -160,6 +160,16 @@ export async function saveLocaleOutcome(response, locale) {
 }
 
 /**
+ * AbortSignal.timeout requires an integer delay. Flush budgets come from
+ * performance.now() and can be fractional, so round up while keeping the
+ * per-request cap and the one-millisecond minimum.
+ */
+export function localeSaveTimeoutMs(remaining) {
+  const bounded = Number.isFinite(remaining) ? remaining : 1;
+  return Math.max(1, Math.min(2500, Math.ceil(bounded)));
+}
+
+/**
  * Resolves initial window locale when opening or reopening a window. Any
  * still-unsaved pending choice is flushed before reading disk; if flushing
  * still fails, keeps that pending choice instead of loading stale disk state.
