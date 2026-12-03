@@ -16,6 +16,35 @@ const requiredAsarFiles = [
   "/server-worker.mjs",
 ];
 
+export async function waitForPackagedStartup(
+  child,
+  readStderr,
+  { timeoutMs = 30_000, schedule = setTimeout, cancel = clearTimeout } = {},
+) {
+  let timer;
+  try {
+    const [message] = await Promise.race([
+      once(child, "message"),
+      once(child, "exit").then(([code, signal]) => [
+        {
+          type: "exit",
+          message: `Packaged service exited before startup (${signal ?? code}).\n${readStderr()}`,
+        },
+      ]),
+      new Promise((resolve) => {
+        timer = schedule(
+          () => resolve([{ type: "timeout", message: "Packaged service timed out." }]),
+          timeoutMs,
+        );
+        timer?.unref?.();
+      }),
+    ]);
+    return message;
+  } finally {
+    if (timer !== undefined) cancel(timer);
+  }
+}
+
 export function normalizeAsarEntries(entries) {
   return entries.map((entry) => `/${String(entry).replaceAll("\\", "/").replace(/^\/+/, "")}`);
 }
@@ -95,21 +124,7 @@ async function startPackagedService(executable, resources, runtime) {
     stderr = (stderr + chunk).slice(-8000);
   });
   try {
-    const [message] = await Promise.race([
-      once(child, "message"),
-      once(child, "exit").then(([code, signal]) => [
-        {
-          type: "exit",
-          message: `Packaged service exited before startup (${signal ?? code}).\n${stderr}`,
-        },
-      ]),
-      new Promise((resolve) =>
-        setTimeout(
-          () => resolve([{ type: "timeout", message: "Packaged service timed out." }]),
-          30_000,
-        ),
-      ),
-    ]);
+    const message = await waitForPackagedStartup(child, () => stderr);
     if (message?.type !== "ready") throw new Error(message?.message ?? "Packaged service failed.");
     const origin = `http://127.0.0.1:${message.port}`;
     const response = await fetch(`${origin}/?locale=en`, {
