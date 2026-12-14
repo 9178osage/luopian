@@ -78,6 +78,31 @@ test(
       await writeFile(truncatedMp3, mp3Bytes.subarray(0, Math.floor(mp3Bytes.length / 2)));
       assert.equal(run(verifyArgs(truncatedMp3, "mp3")).status, 0);
     }
+
+    const cover = path.join(directory, "cover.jpg");
+    const literalPercentCover = path.join(directory, "cover %02d.jpg");
+    assert.equal(
+      run(["-v", "error", "-y", ...source, "-frames:v", "1", "-f", "image2", cover]).status,
+      0,
+    );
+    await copyFile(cover, literalPercentCover);
+    assert.equal(run(verifyArgs(cover, "cover")).status, 0);
+    assert.equal(run(verifyArgs(literalPercentCover, "cover")).status, 0);
+
+    const jpgBytes = await readFile(cover);
+    const truncatedCover = path.join(directory, "truncated.jpg");
+    await writeFile(truncatedCover, jpgBytes.subarray(0, Math.floor(jpgBytes.length / 2)));
+    const truncatedCoverResult = run(verifyArgs(truncatedCover, "cover"));
+    assert.notEqual(truncatedCoverResult.status, 0);
+    assert.equal(classifyVerifyFailure(truncatedCoverResult.stderr), "corrupt");
+
+    const pngAsCover = path.join(directory, "disguised-png.png");
+    const misnamedCover = path.join(directory, "misnamed.jpg");
+    assert.equal(run(["-v", "error", "-y", ...source, "-frames:v", "1", pngAsCover]).status, 0);
+    await copyFile(pngAsCover, misnamedCover);
+    const misnamedResult = run(verifyArgs(misnamedCover, "cover"));
+    assert.notEqual(misnamedResult.status, 0);
+    assert.equal(classifyVerifyFailure(misnamedResult.stderr), "corrupt");
   },
 );
 

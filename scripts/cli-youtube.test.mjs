@@ -156,9 +156,14 @@ if (process.env.LUOPIAN_TEST_MODE === "was-live" && liveFile) {
 if (process.env.LUOPIAN_TEST_MODE === "missing-live" && liveFile) {
   writeFileSync(liveFile, "{}\\n");
 }
-const extension = args.includes("--audio-format") && process.env.LUOPIAN_TEST_MODE !== "wrong-format"
-  ? "mp3"
-  : "mp4";
+const extension =
+  args.includes("--write-thumbnail") && process.env.LUOPIAN_TEST_MODE !== "wrong-format"
+    ? process.env.LUOPIAN_TEST_MODE === "jpeg-cover"
+      ? "jpeg"
+      : "jpg"
+    : args.includes("--audio-format") && process.env.LUOPIAN_TEST_MODE !== "wrong-format"
+      ? "mp3"
+      : "mp4";
 const output = "example." + extension;
 if (process.env.LUOPIAN_TEST_MODE === "interrupted-format") {
   writeFileSync("example.f137.mp4", "finished video stream");
@@ -176,6 +181,9 @@ if (process.env.LUOPIAN_TEST_MODE === "signal") {
     'console.log("download process tree ready");',
     'setTimeout(() => console.log("FFmpeg survived cancellation"), 4000);',
   ].join("\\n")], { stdio: "inherit" });
+} else if (process.env.LUOPIAN_TEST_MODE === "no-cover") {
+  const target = printFile("after_video:") ?? printFile("after_move:");
+  if (target) writeFileSync(target, "NA\\n");
 } else {
   const out = process.env.LUOPIAN_TEST_MODE === "outside" ? "../outside.mp4" : output;
   if (process.env.LUOPIAN_TEST_MODE === "resume" && !existsSync("stream.part")) process.exit(12);
@@ -183,7 +191,8 @@ if (process.env.LUOPIAN_TEST_MODE === "signal") {
     process.exit(12);
   }
   if (!existsSync(out)) writeFileSync(out, "sample video bytes");
-  writeFileSync(printFile("after_move:"), JSON.stringify(out) + "\\n");
+  const target = printFile("after_move:") ?? printFile("after_video:");
+  if (target) writeFileSync(target, JSON.stringify(out) + "\\n");
 }
 `,
   );
@@ -371,7 +380,7 @@ test("CLI rejects removed modes and links", () => {
 test("CLI rejects unsupported output formats", () => {
   const result = runCli(["--format", "webm", url]);
   assert.equal(result.status, 2);
-  assert.match(result.stderr, /mp4, mp4-silent or mp3/i);
+  assert.match(result.stderr, /mp4, mp4-silent, mp3 or cover/i);
 });
 
 test("CLI doctor fails when a required tool cannot run", (t) => {
@@ -533,4 +542,58 @@ test("CLI allows replays and missing live metadata, and keeps empty or Bilibili-
       assert.equal(args[args.indexOf("--break-match-filters") + 1], "!playlist_index");
     }
   }
+});
+
+test("CLI saves JPG covers with -f cover, normalizes .jpeg, and rejects missing covers or live videos", (t) => {
+  const { argsFile, env, outDir } = fixture(t);
+  const command = ["-f", "cover", "-q", "1080", "-o", outDir, url];
+  const result = runCli(command, { env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(result.stdout.includes(path.join(outDir, "example.jpg")));
+  assert.deepEqual(readdirSync(outDir), ["example.jpg"]);
+
+  const args = JSON.parse(readFileSync(argsFile, "utf8"));
+  assert.ok(args.includes("--skip-download"));
+  assert.ok(args.includes("--ignore-no-formats-error"));
+  assert.ok(args.includes("--write-thumbnail"));
+  assert.equal(args[args.indexOf("--convert-thumbnails") + 1], "jpg");
+  assert.equal(args[args.indexOf("--output") + 1], VIDEO_FILENAME);
+  assert.equal(args.includes("--format"), false);
+  const printIdx = args.indexOf("--print-to-file");
+  assert.match(args[printIdx + 1], /^after_video:%\(thumbnails\.-1\.filepath\)j$/);
+
+  const ffmpegArgs = JSON.parse(readFileSync(argsFile + ".ffmpeg", "utf8"));
+  assert.equal(ffmpegArgs[ffmpegArgs.indexOf("-f") + 1], "jpeg_pipe");
+  assert.equal(ffmpegArgs[ffmpegArgs.indexOf("-c:v") + 1], "mjpeg");
+
+  const jpegFixture = fixture(t);
+  const normalized = runCli(["-f", "cover", "-o", jpegFixture.outDir, url], {
+    env: { ...jpegFixture.env, LUOPIAN_TEST_MODE: "jpeg-cover" },
+  });
+  assert.equal(normalized.status, 0, normalized.stderr);
+  assert.deepEqual(readdirSync(jpegFixture.outDir), ["example.jpg"]);
+
+  const missingCoverEn = runCli(command, {
+    env: { ...env, LUOPIAN_LANG: "en", LUOPIAN_TEST_MODE: "no-cover" },
+  });
+  assert.equal(missingCoverEn.status, 1);
+  assert.match(missingCoverEn.stderr, /no cover image/i);
+
+  const missingCoverZh = runCli(command, {
+    env: { ...env, LUOPIAN_LANG: "zh", LUOPIAN_TEST_MODE: "no-cover" },
+  });
+  assert.equal(missingCoverZh.status, 1);
+  assert.match(missingCoverZh.stderr, /没有可下载的封面/);
+
+  const wrongFormat = runCli(command, {
+    env: { ...env, LUOPIAN_TEST_MODE: "wrong-format" },
+  });
+  assert.equal(wrongFormat.status, 1);
+  assert.match(wrongFormat.stderr, /complete file in the requested format/i);
+
+  const liveCover = runCli(command, {
+    env: { ...env, LUOPIAN_TEST_MODE: "live" },
+  });
+  assert.equal(liveCover.status, 1);
+  assert.match(liveCover.stderr, /Live streams cannot be downloaded/i);
 });

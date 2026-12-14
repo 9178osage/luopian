@@ -37,6 +37,8 @@ import {
   MAX_SHARE_TEXT,
   normalizeVideoUrl,
   outputExtension,
+  outputPrintSpec,
+  outputUsesQuality,
   parseLiveState,
   resolveVideoUrl,
   verifyArgs,
@@ -471,22 +473,41 @@ async function downloadFile(url, out, accelerate) {
 }
 
 async function completedFile(record, directory, output) {
+  let raw = "";
   try {
-    const lines = (await readFile(record, "utf8")).trim().split(/\r?\n/);
-    if (lines.length !== 1) throw new CliError(copy.noFile);
-    const file = path.resolve(directory, JSON.parse(lines[0]));
-    const result = await lstat(file);
+    const lines = (await readFile(record, "utf8")).trim().split(/\r?\n/).filter(Boolean);
+    if (lines.length !== 1) throw new CliError(output === "cover" ? copy.noCover : copy.noFile);
+    raw = lines[0].trim();
+    if (output === "cover" && (!raw || raw === "NA")) throw new CliError(copy.noCover);
+    const parsed = JSON.parse(raw);
+    if (parsed === null && output === "cover") throw new CliError(copy.noCover);
+    if (typeof parsed !== "string") throw new CliError(copy.noFile);
+    let file = path.resolve(directory, parsed);
+    let result = await lstat(file);
     if (path.dirname(await realpath(file)) !== (await realpath(directory))) {
       throw new CliError(copy.noFile);
+    }
+    if (output === "cover" && path.extname(file).toLowerCase() === ".jpeg") {
+      const normalized = `${file.slice(0, -5)}.jpg`;
+      const existing = await lstat(normalized).catch((error) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (existing) throw new CliError(copy.noFile);
+      await rename(file, normalized);
+      file = normalized;
+      result = await lstat(file);
     }
     if (path.extname(file).toLowerCase() !== `.${outputExtension(output)}`) {
       throw new CliError(copy.noFile);
     }
     if (result.isFile() && result.size > 0) return file;
-  } catch {
+    throw new CliError(copy.noFile);
+  } catch (error) {
+    if (error instanceof CliError) throw error;
     // No single, usable file was reported by the downloader.
   }
-  throw new CliError(copy.noFile);
+  throw new CliError(output === "cover" && (!raw || raw === "NA") ? copy.noCover : copy.noFile);
 }
 
 // Shares the desktop app's rule, so finished format streams survive an interruption too.
@@ -537,6 +558,7 @@ async function download(url, quality, output, out) {
   const temp = await mkdtemp(path.join(tmpdir(), "luopian-cli-"));
   const record = path.join(temp, "result");
   const liveRecord = path.join(temp, "live");
+  const printOutput = outputPrintSpec(output);
   try {
     const saved = await withStaging(
       outDir,
@@ -561,7 +583,7 @@ async function download(url, quality, output, out) {
                 "--output",
                 videoFilename(output, quality),
                 "--print-to-file",
-                "after_move:%(filepath)j",
+                `${printOutput.when}:${printOutput.template}`,
                 record.replaceAll("%", "%%"),
                 "--print-to-file",
                 `pre_process:${LIVE_PRINT_TEMPLATE}`,
@@ -658,7 +680,9 @@ async function main() {
   if (values.aria2) throw new CliError(copy.aria2Files, 2);
   const output = values.format ?? "mp4";
   if (!isOutput(output)) throw new CliError(copy.invalidFormat, 2);
-  const resolution = output === "mp3" ? "best" : (values.quality ?? values.preset ?? "best");
+  const resolution = outputUsesQuality(output)
+    ? (values.quality ?? values.preset ?? "best")
+    : "best";
   const quality = resolution === "1080" ? "hd1080" : resolution;
   if (!isQuality(quality)) throw new CliError(copy.invalidQuality, 2);
   const url = await resolveVideoUrl(normalized);

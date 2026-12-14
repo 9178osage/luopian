@@ -6,8 +6,14 @@ import {
   MAX_SHARE_TEXT,
   normalizeVideoUrl,
   OUTPUTS,
+  outputExtension,
+  outputPrintSpec,
+  outputUsesQuality,
   resolveVideoUrl,
+  verifyArgs,
+  VIDEO_FILENAME,
   videoArgs,
+  videoFilename,
 } from "../shared/video.mjs";
 
 const bvid = "BV1bK411W797";
@@ -121,4 +127,44 @@ test("recognizes resumable yt-dlp leftovers but not finished files", () => {
   for (const name of ["片段 [abcDEF123_9].mp4", "Track.f1 [abcDEF123_9].mp3", "notes.txt"]) {
     assert.equal(isVideoScratch(name), false, name);
   }
+});
+
+test("cover output configures thumbnail extraction and JPEG verification", () => {
+  assert.ok(OUTPUTS.includes("cover"));
+  assert.equal(outputUsesQuality("cover"), false);
+  assert.equal(outputUsesQuality("mp3"), false);
+  assert.equal(outputUsesQuality("mp4"), true);
+  assert.equal(outputExtension("cover"), "jpg");
+  assert.deepEqual(outputPrintSpec("cover"), {
+    when: "after_video",
+    template: "%(thumbnails.-1.filepath)j",
+  });
+  assert.equal(videoFilename("cover", "hd1080"), VIDEO_FILENAME);
+
+  const args = videoArgs({
+    url: direct,
+    quality: "hd1080",
+    ffmpeg: "/tools/ffmpeg",
+    nodeBin: "/tools/node",
+    output: "cover",
+  });
+  for (const flag of [
+    "--skip-download",
+    "--ignore-no-formats-error",
+    "--write-thumbnail",
+    "--convert-thumbnails",
+    "--ffmpeg-location",
+  ]) {
+    assert.ok(args.includes(flag), `missing ${flag}`);
+  }
+  assert.equal(args[args.indexOf("--convert-thumbnails") + 1], "jpg");
+  for (const flag of ["--format", "--merge-output-format", "--remux-video", "--extract-audio"]) {
+    assert.equal(args.includes(flag), false, `unexpected ${flag}`);
+  }
+
+  const verify = verifyArgs("/tmp/cover %02d.jpg", "cover");
+  assert.equal(verify[verify.indexOf("-err_detect") + 1], "+explode");
+  assert.equal(verify[verify.indexOf("-f") + 1], "jpeg_pipe");
+  assert.equal(verify[verify.indexOf("-c:v") + 1], "mjpeg");
+  assert.equal(verify[verify.indexOf("-map") + 1], "0:v:0");
 });

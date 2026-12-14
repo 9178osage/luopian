@@ -36,6 +36,8 @@ import {
   normalizeFileUrl,
   normalizeVideoUrl,
   outputExtension,
+  outputPrintSpec,
+  outputUsesQuality,
   parseLiveState,
   resolveVideoUrl,
   verifyArgs,
@@ -1220,11 +1222,22 @@ function recordLine(job: Job, line: string, stdout: boolean) {
     return;
   }
   if (stdout && line.startsWith(outputPrefix)) {
+    const raw = line.slice(outputPrefix.length).trim();
+    if (job.view.output === "cover" && (!raw || raw === "NA")) {
+      job.toolError ??= downloadMessages(job.locale).noCover;
+      return;
+    }
     try {
-      const output = JSON.parse(line.slice(outputPrefix.length)) as unknown;
+      const output = JSON.parse(raw) as unknown;
       if (typeof output === "string" && job.outputs.length < 2) job.outputs.push(output);
+      else if (output === null && job.view.output === "cover") {
+        job.toolError ??= downloadMessages(job.locale).noCover;
+      }
     } catch {
-      job.toolError ??= downloadMessages(job.locale).missingOutput;
+      job.toolError ??=
+        job.view.output === "cover"
+          ? downloadMessages(job.locale).noCover
+          : downloadMessages(job.locale).missingOutput;
     }
     return;
   }
@@ -1428,7 +1441,11 @@ async function finishJob(job: Job, code: number | null, signal: NodeJS.Signals |
         view = terminalView(
           job,
           "error",
-          job.liveState ? liveMessage(job.liveState, messages) : messages.missingOutput,
+          job.liveState
+            ? liveMessage(job.liveState, messages)
+            : job.view.output === "cover"
+              ? messages.noCover
+              : messages.missingOutput,
         );
       } else if (publish.kind === "oversize") {
         view = terminalView(job, "error", messages.size);
@@ -1499,9 +1516,36 @@ function trackChild(job: Job, child: ChildProcess | null) {
   job.child = child;
 }
 
+async function normalizeStagedCover(job: Job) {
+  if (job.view.output !== "cover" || job.outputs.length !== 1) return;
+  const staging = transferDir(job);
+  const reported = path.resolve(staging, job.outputs[0]!);
+  if (path.relative(staging, path.dirname(reported)) !== "") return;
+  const filename = path.basename(reported);
+  if (path.extname(filename).toLowerCase() !== ".jpeg") return;
+  const jpgPath = path.join(staging, `${filename.slice(0, -5)}.jpg`);
+  try {
+    const source = await lstat(reported);
+    if (!source.isFile()) return;
+    const existing = await lstat(jpgPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (existing) {
+      job.toolError ??= downloadMessages(job.locale).missingOutput;
+      return;
+    }
+    await rename(reported, jpgPath);
+    job.outputs[0] = jpgPath;
+  } catch {
+    // Keep reported entry untouched so inspect/verify surfaces any storage error.
+  }
+}
+
 function runVideoDownload(job: Job, tools: ResolvedTools) {
   const staging = transferDir(job);
   const { url, quality, output = "mp4" } = job.view;
+  const printOutput = outputPrintSpec(output);
   const child = spawn(
     tools.command,
     [
@@ -1522,10 +1566,11 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
       `postprocess:${POSTPROCESS_PREFIX}${POSTPROCESS_PROGRESS_TEMPLATE}`,
       "--print",
       `pre_process:${livePrefix}${LIVE_PRINT_TEMPLATE}`,
+      ...(output === "cover"
+        ? []
+        : ["--print", `before_dl:${TRACKS_PREFIX}${TRACKS_PRINT_TEMPLATE}`]),
       "--print",
-      `before_dl:${TRACKS_PREFIX}${TRACKS_PRINT_TEMPLATE}`,
-      "--print",
-      `after_move:${outputPrefix}%(filepath)j`,
+      `${printOutput.when}:${outputPrefix}${printOutput.template}`,
       "-P",
       staging,
       "-o",
@@ -1555,6 +1600,8 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
     });
   }).then(async (result) => {
     if (result.code !== 0 || result.signal || job.toolError || job.stopReason) return result;
+    if (output === "cover") await normalizeStagedCover(job);
+    if (job.toolError) return { code: 1, signal: null };
     return (await verifyOutput(job, tools)) === "invalid" ? { code: 1, signal: null } : result;
   });
 }
@@ -1956,7 +2003,7 @@ function downloadSettings(qualityValue: unknown, outputValue: unknown, locale: L
   const messages = downloadMessages(locale);
   const output = outputValue === undefined ? "mp4" : outputValue;
   if (!isOutput(output)) throw new DownloadError(messages.badOutput, 400);
-  const quality = output === "mp3" ? "best" : qualityValue;
+  const quality = outputUsesQuality(output) ? qualityValue : "best";
   if (!isQuality(quality)) throw new DownloadError(messages.badQuality, 400);
   return { output, quality };
 }
@@ -2262,6 +2309,9 @@ async function currentView(job: Job, verifyFiles = true) {
 
 function contentType(filename: string) {
   switch (path.extname(filename).toLowerCase()) {
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
     case ".mp3":
       return "audio/mpeg";
     case ".mp4":

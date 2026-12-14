@@ -1,4 +1,5 @@
-import { ArrowDownToLine, File, Film, Music2 } from "lucide-react";
+import { ArrowDownToLine, File, Film, Image as ImageIcon, Music2 } from "lucide-react";
+import { outputUsesQuality } from "../../../shared/video.mjs";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
 import type { JobView } from "@/lib/downloader/types";
@@ -45,7 +46,13 @@ export function DownloadRow({
 }) {
   const text = copy(locale);
   const active = isActive(job);
-  const MediaIcon = job.file ? File : job.output === "mp3" ? Music2 : Film;
+  const MediaIcon = job.file
+    ? File
+    : job.output === "mp3"
+      ? Music2
+      : job.output === "cover"
+        ? ImageIcon
+        : Film;
   const videoUrl = new URL(job.url);
   const videoId = videoUrl.searchParams.get("v") ?? videoUrl.pathname.split("/").at(-1) ?? "";
   const part = job.file ? null : videoUrl.searchParams.get("p");
@@ -87,7 +94,7 @@ export function DownloadRow({
             {job.file && ` · ${text.file}`}
             {part && ` · P${part}`}
             {job.output && ` · ${text.outputs[job.output]}`}
-            {!job.file && job.output !== "mp3" && ` · ${text[job.quality]}`}
+            {!job.file && outputUsesQuality(job.output ?? "mp4") && ` · ${text[job.quality]}`}
             {job.bytes != null && ` · ${formatBytes(job.bytes)}`}
           </p>
         </div>

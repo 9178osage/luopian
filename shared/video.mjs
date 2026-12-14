@@ -19,7 +19,7 @@ const YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
 const BILIBILI_VIDEO_PATH = /^\/video\/((?:BV[A-Za-z0-9]{10}|av[1-9]\d{0,19}))\/?$/i;
 
 export const VIDEO_FILENAME = "%(title).160B [%(id)s].%(ext)s";
-export const OUTPUTS = /** @type {const} */ (["mp4", "mp4-silent", "mp3"]);
+export const OUTPUTS = /** @type {const} */ (["mp4", "mp4-silent", "mp3", "cover"]);
 export const MAX_BATCH_URLS = 20;
 export const MAX_SHARE_TEXT = 32_768;
 
@@ -181,14 +181,28 @@ export function isOutput(value) {
 }
 
 /** @param {Output} output */
+export function outputUsesQuality(output) {
+  return output !== "mp3" && output !== "cover";
+}
+
+/** @param {Output} output */
 export function outputExtension(output) {
-  return output === "mp3" ? "mp3" : "mp4";
+  if (output === "mp3") return "mp3";
+  if (output === "cover") return "jpg";
+  return "mp4";
+}
+
+/** @param {Output} output */
+export function outputPrintSpec(output) {
+  return output === "cover"
+    ? { when: "after_video", template: "%(thumbnails.-1.filepath)j" }
+    : { when: "after_move", template: "%(filepath)j" };
 }
 
 /** @param {Output} output @param {Quality} quality */
 export function videoFilename(output, quality) {
   const mode = output === "mp4-silent" ? " [silent]" : "";
-  const resolution = output !== "mp3" && quality === "hd1080" ? " [1080p]" : "";
+  const resolution = outputUsesQuality(output) && quality === "hd1080" ? " [1080p]" : "";
   return VIDEO_FILENAME.replace(".%(ext)s", `${mode}${resolution}.%(ext)s`);
 }
 
@@ -196,9 +210,34 @@ export function videoFilename(output, quality) {
  * FFmpeg arguments that read every packet of a finished file without writing
  * anything. A file cut short during a merge or conversion fails this check.
  * MP4 with sound accepts a source that has no audio stream at all.
+ * Cover images are decoded with `jpeg_pipe` + `mjpeg` so literal `%02d` in
+ * titles never expands as a sequence and non-JPEG bytes fail validation.
  * @param {string} file @param {Output} [output]
  */
 export function verifyArgs(file, output = "mp4") {
+  if (output === "cover") {
+    return [
+      "-nostdin",
+      "-v",
+      "error",
+      "-xerror",
+      "-err_detect",
+      "+explode",
+      "-f",
+      "jpeg_pipe",
+      "-c:v",
+      "mjpeg",
+      "-protocol_whitelist",
+      "file",
+      "-i",
+      file,
+      "-map",
+      "0:v:0",
+      "-f",
+      "null",
+      "-",
+    ];
+  }
   return [
     "-nostdin",
     "-v",
@@ -301,6 +340,14 @@ export function videoArgs({ url, quality, ffmpeg, nodeBin, output = "mp4" }) {
   ];
   if (output === "mp3") {
     args.push("--format", "ba/b", "--extract-audio", "--audio-format", "mp3");
+  } else if (output === "cover") {
+    args.push(
+      "--skip-download",
+      "--ignore-no-formats-error",
+      "--write-thumbnail",
+      "--convert-thumbnails",
+      "jpg",
+    );
   } else {
     const formats = output === "mp4-silent" ? `bv${limit}/b${limit}` : `bv*${limit}+ba/b${limit}`;
     args.push("--format", formats, "--merge-output-format", "mp4", "--remux-video", "mp4");

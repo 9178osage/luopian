@@ -35,6 +35,10 @@ const diskError = "Disk0123456";
 const interrupted = "Part0123456";
 const audioVideo = "Aud01234567";
 const silentVideo = "Sil01234567";
+const coverVideo = "Cov01234567";
+const jpegCoverVideo = "JpgE0123456";
+const noCoverVideo = "NoCv0123456";
+const badCoverVideo = "BadCv012345";
 const wrongOutput = "Wrong012345";
 const cutMerge = "Merge012345";
 const cutOff = "CutOff01234";
@@ -122,6 +126,7 @@ if (url.hostname === "www.bilibili.com" && (![${JSON.stringify(biliPart)}, ${JSO
 const id = url.searchParams.get("v") ?? url.pathname.split("/").at(-1);
 const audioFormat = args[args.indexOf("--audio-format") + 1];
 const format = args[args.indexOf("--format") + 1];
+const isCover = args.includes("--write-thumbnail");
 if (id === "${audioVideo}" && (!args.includes("--extract-audio") || audioFormat !== "mp3")) {
   console.error("ERROR: Expected MP3 extraction arguments");
   process.exit(8);
@@ -131,7 +136,24 @@ if (id === "${silentVideo}" &&
   console.error("ERROR: Expected capped video with no audio");
   process.exit(9);
 }
-const extension = id === "${wrongOutput}" ? "webm" : audioFormat === "mp3" ? "mp3" : "mp4";
+if (isCover &&
+  (!args.includes("--skip-download") ||
+    !args.includes("--ignore-no-formats-error") ||
+    args.includes("--format") ||
+    args[args.indexOf("--convert-thumbnails") + 1] !== "jpg")) {
+  console.error("ERROR: Expected cover extraction arguments");
+  process.exit(11);
+}
+const extension =
+  id === "${wrongOutput}"
+    ? "webm"
+    : isCover
+      ? id === "${jpegCoverVideo}"
+        ? "jpeg"
+        : "jpg"
+      : audioFormat === "mp3"
+        ? "mp3"
+        : "mp4";
 const output = path.join(dir, "片段 [" + id + "]." + extension);
 if (id === "${hanging}" || url.href === "${biliHanging}") {
   await writeFile(output + ".part", "partial");
@@ -202,10 +224,17 @@ if (id === "${hanging}" || url.href === "${biliHanging}") {
   } else if (id === "${missingLiveVideo}") {
     console.log("luopian-live:{}");
   }
-  await writeFile(output, "synthetic video");
-  if (id === "${largeVideo}") await truncate(output, ${largeBytes});
-  console.log("luopian-progress:55%|3 MiB/s|00:01");
-  console.log("luopian-file:" + JSON.stringify(output));
+  if (isCover && id === "${noCoverVideo}") {
+    console.log("luopian-file:NA");
+  } else {
+    await writeFile(
+      output,
+      id === "${badCoverVideo}" ? "cut-off cover" : isCover ? "synthetic jpg" : "synthetic video",
+    );
+    if (id === "${largeVideo}") await truncate(output, ${largeBytes});
+    if (!isCover) console.log("luopian-progress:55%|3 MiB/s|00:01");
+    console.log("luopian-file:" + JSON.stringify(output));
+  }
   if (id === "${failure}") {
     console.error("ERROR: Conversion failed");
     process.exitCode = 1;
@@ -4198,5 +4227,68 @@ portable(
     const res = await engine.openJobFile(job.id);
     assert.equal(res.status, 200);
     assert.equal(await res.text(), "synthetic video");
+  },
+);
+
+portable(
+  "cover download extracts JPG without quality, normalizes .jpeg, persists across restart, and handles missing/corrupt covers",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+
+    const job = await engine.startJob({ url: video(coverVideo), output: "cover", lang: "en" });
+    const completed = await waitFor(job, (item) => item.status !== "running");
+    assert.equal(completed.status, "done", completed.error);
+    assert.equal(completed.output, "cover");
+    assert.equal(completed.quality, "best");
+    assert.match(completed.filename, /\.jpg$/);
+
+    const response = await engine.openJobFile(job.id);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "image/jpeg");
+    assert.match(response.headers.get("content-disposition"), /\.jpg/);
+    assert.equal(await response.text(), "synthetic jpg");
+
+    const { stdout } = await exec(process.execPath, [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `const { getJob } = await import(${JSON.stringify(engineUrl)}); console.log(JSON.stringify(await getJob(${JSON.stringify(job.id)})));`,
+    ]);
+    assert.deepEqual(JSON.parse(stdout), completed);
+
+    const jpegJob = await engine.startJob({ url: video(jpegCoverVideo), output: "cover", lang: "en" });
+    const jpegDone = await waitFor(jpegJob, (item) => item.status !== "running");
+    assert.equal(jpegDone.status, "done", jpegDone.error);
+    assert.match(jpegDone.filename, /\.jpg$/);
+    const jpegRes = await engine.openJobFile(jpegJob.id);
+    assert.equal(jpegRes.status, 200);
+    assert.equal(jpegRes.headers.get("content-type"), "image/jpeg");
+
+    const missingJob = await engine.startJob({
+      url: video(noCoverVideo),
+      output: "cover",
+      lang: "zh",
+    });
+    const missingDone = await waitFor(missingJob, (item) => item.status !== "running");
+    assert.equal(missingDone.status, "error");
+    assert.match(missingDone.error, /没有可下载的封面/);
+
+    const badJob = await engine.startJob({
+      url: video(badCoverVideo),
+      output: "cover",
+      lang: "en",
+    });
+    const badDone = await waitFor(badJob, (item) => item.status !== "running");
+    assert.equal(badDone.status, "error");
+    assert.equal((await engine.openJobFile(badJob.id)).status, 404);
+
+    const liveJob = await engine.startJob({
+      url: video(liveVideo),
+      output: "cover",
+      lang: "en",
+    });
+    const liveDone = await waitFor(liveJob, (item) => item.status !== "running");
+    assert.equal(liveDone.status, "error");
+    assert.match(liveDone.error, /Live streams cannot be downloaded/i);
   },
 );

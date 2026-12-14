@@ -8,6 +8,7 @@ import {
   MAX_SHARE_TEXT,
   normalizeVideoUrl,
   OUTPUTS,
+  outputUsesQuality,
   type Output,
 } from "../../../shared/video.mjs";
 import { LanguageToggle } from "@/components/language-toggle";
@@ -53,7 +54,11 @@ function RadioChoices<Option extends string>({
         className={cn(
           "mt-2 grid gap-2",
           // Three labels such as “MP4 without audio” only fit side by side on wider windows.
-          options.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2",
+          options.length === 4
+            ? "grid-cols-1 sm:grid-cols-2"
+            : options.length === 3
+              ? "grid-cols-1 sm:grid-cols-3"
+              : "grid-cols-2",
         )}
       >
         {options.map((value) => (
@@ -93,7 +98,10 @@ export function Studio() {
   const [accelerate, setAccelerate] = useState(false);
   const [engine, setEngine] = useState<EngineInfo | "checking" | "unavailable">("checking");
   const [engineRevision, setEngineRevision] = useState(0);
-  const [pending, setPending] = useState<{ action: "start" | JobAction; id?: string } | null>(null);
+  const [pending, setPending] = useState<{
+    action: "start" | "cover" | JobAction;
+    id?: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [jobError, setJobError] = useState<{ id: string; message: string } | null>(null);
   // Messages are written in the language of the moment, so a language switch clears them.
@@ -224,7 +232,7 @@ export function Studio() {
         body: JSON.stringify({
           urls: queueUrls,
           output,
-          quality: output === "mp3" ? undefined : quality,
+          quality: outputUsesQuality(output) ? quality : undefined,
           accelerate: hasFiles && aria2Available && accelerate,
           lang: locale,
         }),
@@ -232,6 +240,32 @@ export function Studio() {
       });
       refresh(await responseJson<JobView[]>(response, text.cantStart));
       if (editRevision.current === submittedRevision) changeSource("");
+    } catch (cause) {
+      setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
+      refresh();
+    } finally {
+      mutation.current = false;
+      setPending(null);
+    }
+  }
+
+  async function downloadPreviewCover() {
+    if (!preview.result || !canQueue || !videoReady || mutation.current) return;
+    mutation.current = true;
+    setPending({ action: "cover" });
+    setError(null);
+    try {
+      const response = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          urls: [preview.result.details.url],
+          output: "cover",
+          lang: locale,
+        }),
+        signal: abortSignalTimeout(12000),
+      });
+      refresh(await responseJson<JobView[]>(response, text.cantStart));
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
       refresh();
@@ -397,6 +431,9 @@ export function Studio() {
               part={selectedPart}
               showDetails={currentPreview}
               onPartChange={changePart}
+              canDownloadCover={canQueue && videoReady}
+              downloadingCover={pending?.action === "cover"}
+              onDownloadCover={() => void downloadPreviewCover()}
             />
           )}
           {preview.failed && (
@@ -415,7 +452,7 @@ export function Studio() {
               optionLabel={(value) => text.outputs[value]}
             />
           )}
-          {needsVideo && output !== "mp3" && (
+          {needsVideo && outputUsesQuality(output) && (
             <RadioChoices
               name="quality"
               legend={text.quality}
@@ -533,8 +570,9 @@ export function Studio() {
                   changeSource(job.url);
                   if (job.file) setAccelerate(job.file === "aria2");
                   else {
-                    setOutput(job.output ?? "mp4");
-                    if (job.output !== "mp3") setQuality(job.quality);
+                    const nextOutput = job.output ?? "mp4";
+                    setOutput(nextOutput);
+                    if (outputUsesQuality(nextOutput)) setQuality(job.quality);
                   }
                   input.current?.focus();
                 }}
