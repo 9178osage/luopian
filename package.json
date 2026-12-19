@@ -4,14 +4,18 @@
   "sideEffects": false,
   "type": "module",
   "overrides": {
+    "@electron/asar": "4.3.4",
     "@electron/universal": "3.0.6",
     "cross-spawn": "7.1.1",
     "minimatch@^10.2.5": "11.0.10",
     "nf3": "0.3.17",
-    "tar": "8.0.2"
+    "tar": "8.0.2",
+    "temp": {
+      "rimraf": "6.1.5"
+    }
   },
   "scripts": {
-    "postinstall": "node scripts/patch-node-gyp-tar8.mjs",
+    "postinstall": "node scripts/patch-node-gyp-tar8.mjs && node scripts/patch-temp-rimraf6.mjs",
     "dev": "vite dev --host 127.0.0.1 --port 8080",
     "build": "vite build",
     "build:desktop": "vite build --mode desktop",
