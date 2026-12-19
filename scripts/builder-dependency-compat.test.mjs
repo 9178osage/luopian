@@ -32,6 +32,14 @@ test("Electron Builder overrides keep the APIs used for universal apps and file 
     true,
   );
   assert.equal(minimatch("Contents/Resources/app.asar", "**/*.asar", { matchBase: true }), true);
+
+  const semverPackage = appBuilderRequire("semver/package.json");
+  const semver = appBuilderRequire("semver");
+  assert.equal(semverPackage.version, "7.8.6");
+  assert.equal(semver.valid("45.5.0"), "45.5.0");
+  assert.equal(semver.major(semver.coerce("45.5.0")), 45);
+  assert.equal(semver.satisfies("45.5.0", "^45.0.0"), true);
+  assert.equal(semver.gte("26.18.1", "26.0.0"), true);
 });
 
 test("packaged ASAR entries normalize the Windows path separator", () => {
