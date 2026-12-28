@@ -266,13 +266,13 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
         stdout = (stdout + chunk).slice(-128 * 1024);
         if (onHeaders && !headerSaved && child.pid) {
           const heads = stdout.split(/\r?\n\r?\n/);
-          const head = heads.slice(0, -1).find((part) => /^HTTP\/\S+ [2-5]\d\d\b/.test(part));
+          // A probe following redirects needs the final response, not the first 3xx.
+          const head = heads.slice(0, -1).find((part) => /^HTTP\/\S+ [245]\d\d\b/.test(part));
           if (head) {
             // Bytes written without a saved checkpoint could not be verified after a crash.
             headerSaved = onHeaders(head, child.pid).then(
               (accepted) => {
-                // A response that cannot extend the checkpoint is stopped before its body
-                // is written, instead of being downloaded only to be discarded.
+                // Stop a rejected resume or a header-only probe before consuming the body.
                 if (accepted !== false) return;
                 rejected = true;
                 stopWriter();
@@ -417,10 +417,13 @@ function matchesResume({ status, meta, start, end }, resume, offset) {
 
 /** @param {Transfer} options @param {string} part @param {Recovery | null} state */
 async function curlDownload(options, part, state) {
-  const existing = state?.backend === "curl" ? ((await fileSize(part)) ?? 0) : 0;
-  if (state?.backend === "curl" && state.bytes === null && processIsAlive(state.writer)) {
-    throw new FileDownloadError("transfer");
+  if (state?.backend === "curl" && state.bytes === null) {
+    // The runner may exit before curl finishes flushing the partial file.
+    const writer = process.platform === "win32" ? state.writer : -state.writer;
+    if (!(await waitForProcessExit(writer))) throw new FileDownloadError("transfer");
+    options.checkActive?.();
   }
+  const existing = state?.backend === "curl" ? ((await fileSize(part)) ?? 0) : 0;
   const offset = state ? recoverableBytes(state, existing) : 0;
   const resume = offset ? state?.meta : null;
   if (!resume) await clearPartial(options.directory);
@@ -563,9 +566,10 @@ async function canResumeAria(directory, part, state) {
   );
 }
 
-/** @param {Transfer} options @param {boolean} head */
-function probeFile(options, head) {
-  return run(
+/** @param {Transfer} options @param {"HEAD" | "range" | "GET"} mode */
+async function probeFile(options, mode) {
+  const head = mode === "HEAD";
+  const result = await run(
     options,
     options.curl,
     [
@@ -573,7 +577,8 @@ function probeFile(options, head) {
       "--location",
       "--max-redirs",
       "10",
-      ...(head ? ["--head"] : ["--range", "0-0", "--max-filesize", "1", "--output", devNull]),
+      ...(mode === "range" ? ["--range", "0-0"] : []),
+      ...(head ? ["--head"] : ["--max-filesize", "1", "--output", devNull]),
       "--silent",
       "--show-error",
       "--max-time",
@@ -582,13 +587,22 @@ function probeFile(options, head) {
       options.url,
     ],
     "curl",
+    {
+      async onHeaders(headers) {
+        // Older curl versions cannot enforce --max-filesize on a chunked response.
+        if (head) return;
+        const { status, meta } = responseInfo(headers, options.url);
+        if (status === 200 && meta.length === null) return false;
+      },
+    },
   );
+  return { ...result, ...responseInfo(result.stdout, options.url) };
 }
 
 /** @param {Transfer} options @param {string} part @param {Recovery | null} state */
 async function ariaDownload(options, part, state) {
-  const result = await probeFile(options, true);
-  const { status, meta, effectiveUrl } = responseInfo(result.stdout, options.url);
+  const result = await probeFile(options, "HEAD");
+  const { status, meta, effectiveUrl } = result;
   // curl --fail exits non-zero for every 4xx, so classify by the HTTP status first.
   // A failure below 400 means the check never finished, e.g. a redirect target timed out.
   const transient =
@@ -606,22 +620,28 @@ async function ariaDownload(options, part, state) {
   if (status === 404 || status === 410) {
     // For a fresh transfer the ordinary download itself is the confirming GET.
     if (!state) return curlDownload(options, part, null);
-    const check = await probeFile(options, false);
-    if (check.error) throw check.error;
-    const get = responseInfo(check.stdout, options.url);
+    const ranged = await probeFile(options, "range");
+    // Even byte zero is out of range on an empty replacement. Confirm with a plain GET.
+    const get = ranged.status === 416 && !ranged.error ? await probeFile(options, "GET") : ranged;
+    if (get.error) throw get.error;
     if (get.status === 404 || get.status === 410) {
       await clearPartial(options.directory);
       throw new FileDownloadError("http", get.status);
     }
     if (get.status >= 400) throw new FileDownloadError("http", get.status);
-    // A server ignoring Range can hit curl's one-byte limit (exit 63).
+    // A full response can hit curl's one-byte limit (exit 63) or be stopped at its headers.
     if (
       ![200, 204, 206].includes(get.status) ||
-      (check.code !== 0 && !(get.status === 200 && check.code === 63))
+      (get.code !== 0 && !(get.status === 200 && (get.code === 63 || get.rejected)))
     ) {
       throw new FileDownloadError("transfer");
     }
     if (get.meta.html) throw new FileDownloadError("webpage");
+    if (ranged.status === 416 && get.code === 0 && get.status === 200 && get.meta.length === 0) {
+      await clearPartial(options.directory);
+      await writeFile(part, "", { flag: "wx", mode: 0o600 });
+      return { part, filename: get.meta.filename, bytes: 0 };
+    }
     return curlDownload(options, part, null);
   }
   if (

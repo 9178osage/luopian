@@ -1015,11 +1015,9 @@ async function saveManifest(directory, id, saved) {
   await writeFile(path.join(directory, id, jobManifest), JSON.stringify(saved));
 }
 
-portable("unreadable manifests retry on backoff or foreground refresh without reloading healthy jobs", async () => {
-  const directory = await mkdtemp(path.join(temp, "restore-read-"));
-  const [healthy, delayed, locked] = [randomUUID(), randomUUID(), randomUUID()];
-  const now = Date.now();
-  for (const id of [healthy, delayed, locked]) {
+async function seedFinishedJobs(directory, ids, now, status = "error") {
+  const done = status === "done";
+  for (const id of ids) {
     await saveManifest(directory, id, {
       schema: 1,
       ownerPid: process.pid,
@@ -1028,20 +1026,35 @@ portable("unreadable manifests retry on backoff or foreground refresh without re
       view: {
         ...input(good),
         id,
-        status: "error",
+        status,
         startedAt: now - 1000,
-        error: "Failed",
-        percent: null,
+        error: done ? null : "Failed",
+        percent: done ? 100 : null,
         speed: null,
         eta: null,
-        filename: null,
-        bytes: null,
+        filename: done ? "test.mp4" : null,
+        bytes: done ? 4 : null,
       },
     });
+    if (done) {
+      await mkdir(path.join(directory, id, "files"));
+      await writeFile(path.join(directory, id, "files", "test.mp4"), "test");
+    }
   }
-  await mkdir(path.join(directory, randomUUID()));
-  await saveManifest(directory, randomUUID(), { schema: 0 });
-  await restoreIn(directory, `
+}
+
+portable(
+  "unreadable manifests retry on backoff or foreground refresh without reloading healthy jobs",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-read-"));
+    const [healthy, delayed, locked] = [randomUUID(), randomUUID(), randomUUID()];
+    const now = Date.now();
+    await seedFinishedJobs(directory, [healthy, delayed, locked], now);
+    await mkdir(path.join(directory, randomUUID()));
+    await saveManifest(directory, randomUUID(), { schema: 0 });
+    await restoreIn(
+      directory,
+      `
     import assert from "node:assert/strict";
     import fs from "node:fs/promises";
     import path from "node:path";
@@ -1062,7 +1075,8 @@ portable("unreadable manifests retry on backoff or foreground refresh without re
     };
     syncBuiltinESMExports();
     const engine = await import(${JSON.stringify(engineUrl)});
-    const first = await engine.listJobsSnapshot();
+    const [first, concurrent] = await Promise.all([engine.listJobsSnapshot(), engine.listJobsSnapshot()]);
+    assert.deepEqual(first, concurrent);
     assert.deepEqual(first.jobs.map(job => job.id), [healthy]);
     assert.equal(first.headers["x-luopian-pending-sync"], "1");
     const poll = () => engine.listJobs({ verifyFiles: false });
@@ -1080,7 +1094,119 @@ portable("unreadable manifests retry on backoff or foreground refresh without re
     assert.equal(a.headers["x-luopian-pending-sync"], undefined);
     assert.equal(reads.get(healthy), 1);
     assert.equal(reads.get(locked), 3);
-  `);
+  `,
+    );
+  },
+);
+
+portable(
+  "permanently unreadable jobs stop polling but remain available to explicit requests",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "restore-denied-"));
+    const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    const now = Date.now();
+    await seedFinishedJobs(directory, ids, now, "done");
+    await restoreIn(
+      directory,
+      `
+    import assert from "node:assert/strict";
+    import fs from "node:fs/promises";
+    import path from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const [lookup, file, retry, refresh] = ${JSON.stringify(ids)};
+    let now = ${now};
+    Date.now = () => now;
+    const read = fs.readFile;
+    const reads = [];
+    let denied = true;
+    fs.readFile = async (target, ...args) => {
+      if (path.basename(target) === ${JSON.stringify(jobManifest)}) {
+        reads.push(path.basename(path.dirname(target)));
+        if (denied) throw Object.assign(new Error("Access denied"), { code: "EACCES" });
+      }
+      return read(target, ...args);
+    };
+    syncBuiltinESMExports();
+    const engine = await import(${JSON.stringify(engineUrl)});
+    const poll = () => engine.listJobsSnapshot({ verifyFiles: false });
+    const pending = "x-luopian-pending-sync";
+    assert.equal((await poll()).headers[pending], "1");
+    denied = false;
+    reads.length = 0;
+    assert.equal((await engine.getJob(lookup)).id, lookup);
+    assert.deepEqual(reads, [lookup]);
+    denied = true;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      now += 60_000;
+      await poll();
+    }
+    assert.equal(engine.hasPendingSync(), false);
+    assert.equal(reads.filter(id => id === file).length, 5);
+    reads.length = 0;
+    now += 60_000;
+    assert.equal((await poll()).headers[pending], undefined);
+    assert.deepEqual(reads, []);
+    assert.equal((await engine.listJobsSnapshot()).headers[pending], undefined);
+    denied = false;
+    reads.length = 0;
+    const response = await engine.openJobFile(file);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "test");
+    assert.deepEqual(reads, [file]);
+    await assert.rejects(engine.retryJob(retry), { status: 409 });
+    assert.deepEqual(reads, [file, retry]);
+    assert.equal((await engine.listJobs()).length, 4);
+    assert.deepEqual(reads, [file, retry, refresh]);
+  `,
+    );
+  },
+);
+
+portable("foreground refresh covers jobs outside an in-flight passive manifest retry", async () => {
+  const directory = await mkdtemp(path.join(temp, "restore-concurrent-"));
+  const ids = [randomUUID(), randomUUID()];
+  const now = Date.now();
+  await seedFinishedJobs(directory, ids, now);
+  await restoreIn(
+    directory,
+    `
+    import assert from "node:assert/strict";
+    import fs from "node:fs/promises";
+    import path from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const [due, later] = ${JSON.stringify(ids)};
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const reads = new Map();
+    const read = fs.readFile;
+    let now = ${now};
+    Date.now = () => now;
+    fs.readFile = async (file, ...args) => {
+      const id = path.basename(path.dirname(file));
+      const count = (reads.get(id) ?? 0) + 1;
+      reads.set(id, count);
+      if (count === 1) now = ${now} + (id === later ? 1000 : 0);
+      if (count === 2 && id === due) {
+        started.resolve();
+        await release.promise;
+      }
+      if (count === 1 || id === due) throw Object.assign(new Error("I/O error"), { code: "EIO" });
+      return read(file, ...args);
+    };
+    syncBuiltinESMExports();
+    const engine = await import(${JSON.stringify(engineUrl)});
+    assert.deepEqual(await engine.listJobs(), []);
+    now = ${now} + 4000;
+    const passive = engine.listJobs({ verifyFiles: false });
+    await started.promise;
+    const foreground = Promise.all([engine.listJobs(), engine.listJobs()]);
+    release.resolve();
+    await passive;
+    for (const rows of await foreground) assert.deepEqual(rows.map(job => job.id), [later]);
+    assert.equal(reads.get(due), 2);
+    assert.equal(reads.get(later), 2);
+  `,
+  );
 });
 
 portable("restoring skips manifests whose visible fields have the wrong type", async () => {

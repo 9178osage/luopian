@@ -86,6 +86,7 @@ const minimumFreeBytes = 512n * 1024n ** 2n;
 const previewMaxBytes = 2 * 1024 ** 3;
 const keepFor = 3 * 60 * 60 * 1000;
 const fileCheckTtlMs = 30 * 1000;
+const manifestRetryDelays = [4000, 8000, 16_000, 32_000, 60_000];
 const queueLimit = 100;
 const keepCount = queueLimit;
 const outputPrefix = "luopian-file:";
@@ -143,9 +144,9 @@ type Store = {
   jobs: Map<string, Job>;
   pending: Promise<JobView> | null;
   active: Job | null;
-  loading: Promise<void> | null;
-  reloading?: Promise<void>;
-  unreadable: Map<string, { retryAt: number; delay: number }>;
+  loading: Promise<void> | "loaded" | null;
+  reloading?: { ids: Set<string>; done: Promise<void> };
+  unreadable: Map<string, { retryAt: number; failures: number }>;
   pruning: Promise<void> | null;
   pruneTimer: NodeJS.Timeout | null;
   mutations: Promise<void>;
@@ -964,7 +965,9 @@ function needsSync(job: Job) {
 }
 
 export function hasPendingSync() {
-  if (store.unreadable.size) return true;
+  for (const pending of store.unreadable.values()) {
+    if (Number.isFinite(pending.retryAt)) return true;
+  }
   for (const job of store.jobs.values()) {
     if (needsSync(job)) return true;
   }
@@ -983,14 +986,20 @@ async function syncJob(job: Job, forcePersist: boolean) {
   });
 }
 
-async function restoreJobs(ids: string[]) {
+async function restoreJobs(ids: Iterable<string>) {
   for (const id of ids) {
     if (store.jobs.has(id)) continue;
     const dir = path.join(root, id);
     const saved = await readManifest(dir, id);
     if (saved === "unreadable") {
-      const delay = Math.min((store.unreadable.get(id)?.delay ?? 2000) * 2, 60_000);
-      store.unreadable.set(id, { retryAt: Date.now() + delay, delay });
+      const pending = store.unreadable.get(id);
+      const now = Date.now();
+      // Early manual checks neither consume nor restart the automatic retry budget.
+      if (!pending || now >= pending.retryAt) {
+        const failures = (pending?.failures ?? 0) + 1;
+        const delay = manifestRetryDelays[failures - 1] ?? Infinity;
+        store.unreadable.set(id, { retryAt: now + delay, failures });
+      }
       continue;
     }
     store.unreadable.delete(id);
@@ -1078,26 +1087,34 @@ function armPruneTimer() {
 
 let lastSweep = 0;
 
-async function ready(refresh = false) {
-  const firstLoad = !store.loading;
-  store.loading ??= loadJobs().catch((error: unknown) => {
-    store.loading = null;
-    throw error;
-  });
-  await store.loading;
-  if (!firstLoad && !store.reloading && store.unreadable.size) {
+async function ready({ refresh = false, jobId }: { refresh?: boolean; jobId?: string } = {}) {
+  if (store.loading !== "loaded") {
+    store.loading ??= loadJobs().catch((error: unknown) => {
+      store.loading = null;
+      throw error;
+    });
+    await store.loading;
+    store.loading = "loaded";
+  } else if (store.unreadable.size || store.reloading) {
     const now = Date.now();
-    const due = [...store.unreadable]
-      .filter(([, pending]) => refresh || now >= pending.retryAt)
-      .map(([id]) => id);
-    if (due.length) {
-      store.reloading = restoreJobs(due).finally(() => {
+    const ids = new Set<string>();
+    for (const [id, pending] of store.unreadable) {
+      if (refresh || id === jobId || now >= pending.retryAt) ids.add(id);
+    }
+    // A foreground refresh may need more IDs than the passive batch it joins.
+    while (store.reloading) {
+      for (const id of store.reloading.ids) ids.delete(id);
+      await store.reloading.done;
+    }
+    if (ids.size) {
+      const done = restoreJobs(ids).finally(() => {
         store.reloading = undefined;
         lastSweep = 0;
       });
+      store.reloading = { ids, done };
+      await done;
     }
   }
-  if (store.reloading) await store.reloading;
   if (Date.now() - lastSweep >= 60_000) {
     lastSweep = Date.now();
     await schedulePrune();
@@ -2157,7 +2174,7 @@ function hasExpired(job: Job, now = Date.now()) {
  * the body always comes with x-luopian-expires-in.
  */
 export async function listJobsSnapshot({ verifyFiles = true }: { verifyFiles?: boolean } = {}) {
-  await ready(verifyFiles);
+  await ready({ refresh: verifyFiles });
   let finished = 0;
   const recent = [...store.jobs.values()]
     .filter((job) => job.view.status !== "queued")
@@ -2186,7 +2203,7 @@ export async function listJobs(options: { verifyFiles?: boolean } = {}): Promise
 
 async function findJob(id: string) {
   if (!JOB_ID.test(id)) return null;
-  await ready();
+  await ready({ jobId: id });
   const job = store.jobs.get(id);
   return job && !hasExpired(job) ? job : null;
 }

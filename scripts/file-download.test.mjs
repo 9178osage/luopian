@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { appendFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -118,6 +119,59 @@ test(
     assert.equal(result.filename, "测试.zip");
     assert.deepEqual(await readFile(result.part), complete);
     assert.deepEqual(ranges, [[128 * 1024, '"same-file"']]);
+  },
+);
+
+test(
+  "curl waits for its previous writer group and resumes from the final size",
+  { skip: curlMissing },
+  async (t) => {
+    const ranges = [];
+    const server = await fixture(t, (req, res) => {
+      ranges.push(req.headers.range);
+      res
+        .writeHead(206, {
+          ETag: '"same"',
+          "Content-Range": "bytes 2-2/3",
+          "Content-Length": 1,
+        })
+        .end("c");
+    });
+    if (!server) return;
+    const { directory, url } = server;
+    const part = path.join(directory, "transfer.part");
+    const writer = 123456;
+    await writeFile(part, "a");
+    await writeFile(
+      path.join(directory, "transfer.json"),
+      JSON.stringify({
+        backend: "curl",
+        url,
+        writer,
+        bytes: null,
+        meta: {
+          resource: createHash("sha256").update(url).digest("hex"),
+          validator: '"same"',
+          length: 3,
+          filename: "get",
+        },
+      }),
+    );
+    // The group leader has exited, but the writer is still flushing the last byte.
+    const kill = process.kill;
+    let flushing = true;
+    t.mock.method(process, "kill", (pid, signal) => {
+      if (Math.abs(pid) !== writer || signal !== 0) return kill(pid, signal);
+      if (pid === (process.platform === "win32" ? writer : -writer) && flushing) {
+        flushing = false;
+        appendFileSync(part, "b");
+        return true;
+      }
+      throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    });
+    const result = await downloadDirectFile(server);
+    assert.deepEqual(ranges, ["bytes=2-"]);
+    assert.equal(await readFile(result.part, "utf8"), "abc");
   },
 );
 
@@ -759,6 +813,19 @@ test("a fresh accelerated download uses GET when HEAD reports a missing file", {
   assert.deepEqual(requests, ["HEAD", "GET"]);
 });
 
+async function seedAriaSegments({ directory, url }) {
+  await writeFile(
+    path.join(directory, "transfer.json"),
+    JSON.stringify({
+      backend: "aria2",
+      url,
+      meta: { resource: "a".repeat(64), validator: '"old"', length: 8, filename: "get" },
+    }),
+  );
+  await writeFile(path.join(directory, "transfer.part"), "old");
+  await writeFile(path.join(directory, "transfer.part.aria2"), "segments");
+}
+
 test("HEAD 410 preserves aria2 segments until GET confirms availability or deletion", { skip: curlMissing }, async (t) => {
   let status = 503;
   const ranges = [];
@@ -774,15 +841,7 @@ test("HEAD 410 preserves aria2 segments until GET confirms availability or delet
   if (!server) return;
   const { directory, url } = server;
   const options = { ...server, aria2: "unused" };
-  const seed = async () => {
-    await writeFile(path.join(directory, "transfer.json"), JSON.stringify({
-      backend: "aria2", url,
-      meta: { resource: "a".repeat(64), validator: '"old"', length: 8, filename: "get" },
-    }));
-    await writeFile(path.join(directory, "transfer.part"), "old");
-    await writeFile(path.join(directory, "transfer.part.aria2"), "segments");
-  };
-  await seed();
+  await seedAriaSegments(server);
   await assert.rejects(downloadDirectFile(options), { kind: "http", status: 503 });
   assert.equal(await hasDirectCheckpoint(directory, url), true);
   assert.equal(await readFile(path.join(directory, "transfer.part"), "utf8"), "old");
@@ -790,13 +849,71 @@ test("HEAD 410 preserves aria2 segments until GET confirms availability or delet
     const result = await downloadDirectFile(options);
     assert.equal(await readFile(result.part, "utf8"), "new");
     assert.equal(await hasDirectCheckpoint(directory, url), false);
-    await seed();
+    await seedAriaSegments(server);
   }
   status = 404;
   await assert.rejects(downloadDirectFile(options), { kind: "http", status: 404 });
   assert.deepEqual(await readdir(directory), []);
   assert.deepEqual(ranges, ["bytes=0-0", "bytes=0-0", undefined, "bytes=0-0", undefined, "bytes=0-0"]);
 });
+
+test(
+  "HEAD 404 and Range 416 confirm an empty replacement without losing segments on a transient GET",
+  { skip: curlMissing },
+  async (t) => {
+    let available = false;
+    const requests = [];
+    const server = await fixture(t, (req, res) => {
+      requests.push(req.headers.range ?? req.method);
+      if (req.method === "HEAD") return res.writeHead(404).end();
+      if (req.headers.range) return res.writeHead(416, { "Content-Range": "bytes */0" }).end();
+      if (!available) return res.writeHead(503).end();
+      res
+        .writeHead(200, {
+          "Content-Length": 0,
+          "Content-Disposition": "attachment; filename=empty.bin",
+        })
+        .end();
+    });
+    if (!server) return;
+    const options = { ...server, aria2: "unused" };
+    await seedAriaSegments(server);
+    await assert.rejects(downloadDirectFile(options), { kind: "http", status: 503 });
+    assert.equal(await hasDirectCheckpoint(server.directory, server.url), true);
+    available = true;
+    const result = await downloadDirectFile(options);
+    assert.equal(result.bytes, 0);
+    assert.equal(result.filename, "empty.bin");
+    assert.equal((await stat(result.part)).size, 0);
+    assert.deepEqual(await readdir(server.directory), ["transfer.part"]);
+    assert.deepEqual(requests, ["HEAD", "bytes=0-0", "GET", "HEAD", "bytes=0-0", "GET"]);
+  },
+);
+
+test(
+  "a redirected chunked GET ignoring Range is stopped at the headers before downloading afresh",
+  { skip: curlMissing, timeout: 8000 },
+  async (t) => {
+    let probe;
+    const server = await fixture(t, (req, res) => {
+      if (req.method === "HEAD") return res.writeHead(404).end();
+      if (req.url === "/get") return res.writeHead(302, { Location: "/target" }).end();
+      if (req.headers.range) {
+        probe = res;
+        res.writeHead(200, { "Transfer-Encoding": "chunked" });
+        res.flushHeaders();
+        return;
+      }
+      res.end("new");
+    });
+    if (!server) return;
+    await seedAriaSegments(server);
+    const result = await downloadDirectFile({ ...server, aria2: "unused" });
+    assert.equal(await readFile(result.part, "utf8"), "new");
+    assert.equal(probe.destroyed, true);
+    assert.equal(probe.writableFinished, false);
+  },
+);
 
 for (const headStatus of [503, 302, 404, 405]) {
   test(
