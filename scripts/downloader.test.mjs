@@ -22,6 +22,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
 import { LIVE_MATCH_FILTER } from "../shared/video.mjs";
+import { waitForProcessExit } from "../shared/process-lifetime.mjs";
 import { guardStudioMutation, readDownloadRequest } from "../src/lib/downloader/request-guard.ts";
 
 const exec = promisify(execFile);
@@ -346,6 +347,66 @@ portable("server holds a single download slot through startup", async () => {
   await engine.cancelJob(job.id);
   await waitFor(job, (item) => item.status === "canceled");
 });
+
+for (const stage of ["yt-dlp", "ffmpeg"]) {
+  portable(
+    `forced service exit stops ${stage} and its helper without a shutdown hook`,
+    async (t) => {
+      const directory = await mkdtemp(path.join(temp, "tool-owner-"));
+      const marker = path.join(directory, "pids.json");
+      const tool = path.join(directory, "hold.mjs");
+      await writeFile(
+        tool,
+        `
+      import { spawn } from "node:child_process";
+      if (process.argv.length === 3) {
+        console.log("test version");
+        process.exit(0);
+      }
+      const helper = spawn(process.execPath, ["-e", ${JSON.stringify(`
+        process.on("SIGTERM", () => {});
+        require("node:fs").writeFileSync(${JSON.stringify(marker)}, JSON.stringify([process.ppid, process.pid]));
+        setTimeout(() => {}, 12000);
+      `)}], { stdio: "ignore" });
+      helper.on("exit", () => process.exit(1));
+    `,
+      );
+      const owner = spawn(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--input-type=module",
+          "-e",
+          `const engine = await import(${JSON.stringify(engineUrl)});
+       await engine.startJob(${JSON.stringify(input(good))});`,
+        ],
+        {
+          env: {
+            ...process.env,
+            LUOPIAN_ROOT: path.join(directory, "jobs"),
+            [stage === "yt-dlp" ? "LUOPIAN_YTDLP" : "LUOPIAN_FFMPEG"]: tool,
+          },
+          stdio: "ignore",
+        },
+      );
+      t.after(() => {
+        if (owner.exitCode === null && owner.signalCode === null) owner.kill("SIGKILL");
+      });
+      const deadline = Date.now() + 6000;
+      let pids;
+      while (!pids) {
+        const data = await readFile(marker, "utf8").catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (data) pids = JSON.parse(data);
+        else if (Date.now() >= deadline) assert.fail(`${stage} helper did not start`);
+        else await sleep(25);
+      }
+      assert.equal(owner.kill("SIGKILL"), true);
+      assert.deepEqual(await Promise.all(pids.map(waitForProcessExit)), [true, true]);
+    },
+  );
+}
 
 test(
   "server holds a single download slot while a download is canceling",

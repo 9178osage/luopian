@@ -26,7 +26,7 @@ import {
   FileDownloadError,
   inspectDirectCheckpoint,
 } from "../shared/direct-download.mjs";
-import { processIsAlive, waitForProcessExit } from "../shared/process-lifetime.mjs";
+import { processIsAlive, spawnTool, waitForProcessExit } from "../shared/process-lifetime.mjs";
 import {
   extractDownloadUrls,
   isOutput,
@@ -232,12 +232,11 @@ function runMediaTool(
   checkActive();
   return new Promise((resolve, reject) => {
     const tool = toolCommand(bin, args);
-    const child = spawn(tool.command, tool.args, {
+    const child = spawnTool(tool.command, tool.args, {
       cwd,
       env,
-      stdio: ["ignore", "inherit", captureStderr ? "pipe" : "inherit"],
-      detached: !windows,
-      windowsHide: true,
+      stdout: "inherit",
+      stderr: captureStderr ? "pipe" : "inherit",
     });
     onProcess(child);
     let stderr = "";

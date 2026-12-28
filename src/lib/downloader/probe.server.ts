@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
 
+import { spawnTool } from "../../../shared/process-lifetime.mjs";
 import {
   LIVE_PRINT_TEMPLATE,
   liveStateFromError,
@@ -57,12 +57,7 @@ function runProbe(command: string, args: string[], env: NodeJS.ProcessEnv, signa
   return new Promise<string>((resolve, reject) => {
     signal.throwIfAborted();
     const windows = process.platform === "win32";
-    const child = spawn(command, args, {
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: !windows,
-      windowsHide: true,
-    });
+    const child = spawnTool(command, args, { env });
     let stdout = "";
     let stderr = "";
     let overflow = false;
@@ -75,14 +70,14 @@ function runProbe(command: string, args: string[], env: NodeJS.ProcessEnv, signa
       }
     };
     signal.addEventListener("abort", abort, { once: true });
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
       stdout += chunk;
       if (stdout.length > 512 * 1024 && !overflow) {
         overflow = true;
         abort();
       }
     });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = (stderr + chunk).slice(-8192);
     });
     child.once("error", (error) => {

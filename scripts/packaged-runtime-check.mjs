@@ -14,6 +14,7 @@ const requiredAsarFiles = [
   "/preload.cjs",
   "/runtime.mjs",
   "/server-worker.mjs",
+  "/tool-runner.mjs",
 ];
 
 export async function waitForPackagedStartup(

@@ -6,7 +6,7 @@ import { devNull } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
-import { processIsAlive, waitForProcessExit } from "./process-lifetime.mjs";
+import { processIsAlive, spawnTool, waitForProcessExit } from "./process-lifetime.mjs";
 
 const partialName = "transfer.part";
 const stateName = "transfer.json";
@@ -224,12 +224,21 @@ async function fileSize(filename) {
 function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
   options.checkActive?.();
   return new Promise((resolve) => {
-    const child = spawn(command, args, {
-      env: options.env,
-      windowsHide: true,
-      detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    // aria2 already watches this process via --stop-with-process.
+    const child =
+      backend === "curl"
+        ? spawnTool(command, args, { env: options.env })
+        : spawn(command, args, {
+            env: options.env,
+            windowsHide: true,
+            detached: process.platform !== "win32",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+    const stopWriter = () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      if (child.connected) child.send("stop");
+      else child.kill("SIGTERM");
+    };
     let stdout = "";
     let stderr = "";
     let tail = "";
@@ -251,7 +260,7 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
         if (info) options.onProgress?.({ percent: Number(info[1]), speed: info[2], eta: info[3] });
       }
     };
-    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    child.stdout?.setEncoding("utf8").on("data", (chunk) => {
       if (backend === "aria2") progress(chunk);
       else {
         stdout = (stdout + chunk).slice(-128 * 1024);
@@ -266,18 +275,18 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
                 // is written, instead of being downloaded only to be discarded.
                 if (accepted !== false) return;
                 rejected = true;
-                if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+                stopWriter();
               },
               (cause) => {
                 checkpointError = cause;
-                if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+                stopWriter();
               },
             );
           }
         }
       }
     });
-    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    child.stderr?.setEncoding("utf8").on("data", (chunk) => {
       stderr = (stderr + chunk).slice(-4096);
       progress(chunk);
     });
@@ -308,7 +317,7 @@ function run(options, command, args, backend, { onSpawn, onHeaders } = {}) {
     const writerSaved = child.pid
       ? onSpawn?.(child.pid).catch((cause) => {
           error = cause;
-          if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+          stopWriter();
         })
       : undefined;
     options.onProcess?.(child);

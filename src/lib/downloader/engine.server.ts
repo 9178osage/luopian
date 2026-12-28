@@ -18,7 +18,7 @@ import { Readable } from "node:stream";
 import { promisify, stripVTControlCharacters } from "node:util";
 
 import { brewPathEnv, resolveTools, toolCommand } from "../../../cli/tools.mjs";
-import { processIsAlive } from "../../../shared/process-lifetime.mjs";
+import { processIsAlive, spawnTool } from "../../../shared/process-lifetime.mjs";
 import {
   downloadDirectFile,
   FileDownloadError,
@@ -1581,7 +1581,7 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
   const staging = transferDir(job);
   const { url, quality, output = "mp4" } = job.view;
   const printOutput = outputPrintSpec(output);
-  const child = spawn(
+  const child = spawnTool(
     tools.command,
     [
       ...tools.prefix,
@@ -1613,13 +1613,7 @@ function runVideoDownload(job: Job, tools: ResolvedTools) {
       "--",
       url,
     ],
-    {
-      cwd: staging,
-      env: tools.env,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: !windows,
-      windowsHide: true,
-    },
+    { cwd: staging, env: tools.env },
   );
   trackChild(job, child);
   watchLines(child.stdout, (line) => recordLine(job, line, true));
@@ -1650,12 +1644,10 @@ async function verifyFile(
   job?: Job,
 ): Promise<"valid" | "corrupt" | "unavailable"> {
   const { command, args } = toolCommand(tools.ffmpeg, verifyArgs(output, outputMode));
-  const child = spawn(command, args, {
+  const child = spawnTool(command, args, {
     cwd: outputDir,
     env: tools.env,
-    stdio: ["ignore", "ignore", "pipe"],
-    detached: !windows,
-    windowsHide: true,
+    stdout: "ignore",
   });
   if (job) trackChild(job, child);
   let stderr = "";

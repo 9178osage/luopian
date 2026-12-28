@@ -591,8 +591,8 @@ for (const mode of ["CLI", "desktop"]) {
       });
       assert.equal(child.kill("SIGKILL"), true);
       assert.deepEqual(await exited, [null, "SIGKILL"]);
-      activeResponse.destroy();
-      await waitForValue(() => !processIsAlive(checkpoint.writer));
+      // Leave the response open: the owner disappearing must stop curl itself.
+      await waitForValue(() => activeResponse.destroyed && !processIsAlive(-checkpoint.writer));
 
       if (desktop) {
         const code = `
@@ -628,11 +628,12 @@ for (const mode of ["CLI", "desktop"]) {
 
 test(
   "a checkpoint that cannot be saved fails the transfer as a write error",
-  { skip: curlMissing },
+  { skip: curlMissing, timeout: 8000 },
   async (t) => {
     const server = await fixture(t, (_req, res) => {
       res.writeHead(200, { ETag: '"unsaved"', "Content-Length": 4 });
-      res.end("data");
+      // Keep curl running until the failed checkpoint explicitly stops it.
+      res.write("da");
     });
     if (!server) return;
     // A directory in the temporary file's place makes the checkpoint write fail.

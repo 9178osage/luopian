@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [bundle, requestedPort] = process.argv.slice(2);
 const token = Buffer.from(process.env.LUOPIAN_DESKTOP_TOKEN ?? "", "utf8");
@@ -64,6 +64,9 @@ async function serve() {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid desktop port.");
   process.env.LUOPIAN_DESKTOP = "1";
   globalThis[desktopRequest] = requests;
+  globalThis[Symbol.for("luopian.toolRunner")] = fileURLToPath(
+    new URL("./tool-runner.mjs", import.meta.url),
+  );
   const { middleware } = await import(pathToFileURL(bundle).href);
   if (typeof middleware !== "function") throw new Error("The desktop bundle has no HTTP handler.");
   if (shuttingDown) return;
