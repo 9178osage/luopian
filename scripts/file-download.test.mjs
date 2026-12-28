@@ -745,6 +745,58 @@ test(
   },
 );
 
+test("a fresh accelerated download uses GET when HEAD reports a missing file", { skip: curlMissing }, async (t) => {
+  const requests = [];
+  const server = await fixture(t, (req, res) => {
+    requests.push(req.method);
+    if (req.method === "HEAD") return res.writeHead(404).end();
+    res.end("available");
+  });
+  if (!server) return;
+  const result = await downloadDirectFile({ ...server, aria2: "unused" });
+  assert.equal(await readFile(result.part, "utf8"), "available");
+  assert.deepEqual(requests, ["HEAD", "GET"]);
+});
+
+test("HEAD 410 preserves aria2 segments until GET confirms availability or deletion", { skip: curlMissing }, async (t) => {
+  let status = 503;
+  const ranges = [];
+  const server = await fixture(t, (req, res) => {
+    if (req.method === "HEAD") return res.writeHead(410).end();
+    ranges.push(req.headers.range);
+    if (status === 206 && req.headers.range) {
+      return res.writeHead(206, { "Content-Range": "bytes 0-0/3" }).end("n");
+    }
+    if (status >= 400) return res.writeHead(status).end();
+    res.writeHead(200, { "Content-Length": 3 }).end("new");
+  });
+  if (!server) return;
+  const { directory, url } = server;
+  const options = { ...server, aria2: "unused" };
+  const seed = async () => {
+    await writeFile(path.join(directory, "transfer.json"), JSON.stringify({
+      backend: "aria2", url,
+      meta: { resource: "a".repeat(64), validator: '"old"', length: 8, filename: "get" },
+    }));
+    await writeFile(path.join(directory, "transfer.part"), "old");
+    await writeFile(path.join(directory, "transfer.part.aria2"), "segments");
+  };
+  await seed();
+  await assert.rejects(downloadDirectFile(options), { kind: "http", status: 503 });
+  assert.equal(await hasDirectCheckpoint(directory, url), true);
+  assert.equal(await readFile(path.join(directory, "transfer.part"), "utf8"), "old");
+  for (status of [206, 200]) {
+    const result = await downloadDirectFile(options);
+    assert.equal(await readFile(result.part, "utf8"), "new");
+    assert.equal(await hasDirectCheckpoint(directory, url), false);
+    await seed();
+  }
+  status = 404;
+  await assert.rejects(downloadDirectFile(options), { kind: "http", status: 404 });
+  assert.deepEqual(await readdir(directory), []);
+  assert.deepEqual(ranges, ["bytes=0-0", "bytes=0-0", undefined, "bytes=0-0", undefined, "bytes=0-0"]);
+});
+
 for (const headStatus of [503, 302, 404, 405]) {
   test(
     `aria2 handles a HEAD ${headStatus} after an interrupted download`,

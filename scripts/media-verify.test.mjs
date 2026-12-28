@@ -45,6 +45,9 @@ test(
     assert.equal(run(verifyArgs(video, "mp4")).status, 0);
     assert.equal(run(verifyArgs(video, "mp4-silent")).status, 0);
     assert.equal(run(verifyArgs(withAudio, "mp4")).status, 0);
+    const unexpectedAudio = run(verifyArgs(withAudio, "mp4-silent"));
+    assert.notEqual(unexpectedAudio.status, 0);
+    assert.equal(classifyVerifyFailure(unexpectedAudio.stderr), "corrupt");
     assert.notEqual(run(verifyArgs(video, "mp3")).status, 0);
 
     // An unmerged format stream also passes FFmpeg, so recovery relies on scratch naming.

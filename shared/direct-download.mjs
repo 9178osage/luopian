@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, mkdir, readFile, rename, rm, truncate, writeFile } from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -553,9 +554,9 @@ async function canResumeAria(directory, part, state) {
   );
 }
 
-/** @param {Transfer} options @param {string} part @param {Recovery | null} state */
-async function ariaDownload(options, part, state) {
-  const result = await run(
+/** @param {Transfer} options @param {boolean} head */
+function probeFile(options, head) {
+  return run(
     options,
     options.curl,
     [
@@ -563,7 +564,7 @@ async function ariaDownload(options, part, state) {
       "--location",
       "--max-redirs",
       "10",
-      "--head",
+      ...(head ? ["--head"] : ["--range", "0-0", "--max-filesize", "1", "--output", devNull]),
       "--silent",
       "--show-error",
       "--max-time",
@@ -573,6 +574,11 @@ async function ariaDownload(options, part, state) {
     ],
     "curl",
   );
+}
+
+/** @param {Transfer} options @param {string} part @param {Recovery | null} state */
+async function ariaDownload(options, part, state) {
+  const result = await probeFile(options, true);
   const { status, meta, effectiveUrl } = responseInfo(result.stdout, options.url);
   // curl --fail exits non-zero for every 4xx, so classify by the HTTP status first.
   // A failure below 400 means the check never finished, e.g. a redirect target timed out.
@@ -589,9 +595,25 @@ async function ariaDownload(options, part, state) {
     throw new FileDownloadError("transfer", status >= 400 ? status : undefined);
   }
   if (status === 404 || status === 410) {
-    // The file is gone, so its saved segments can never be completed.
-    await clearPartial(options.directory);
-    throw new FileDownloadError("http", status);
+    // For a fresh transfer the ordinary download itself is the confirming GET.
+    if (!state) return curlDownload(options, part, null);
+    const check = await probeFile(options, false);
+    if (check.error) throw check.error;
+    const get = responseInfo(check.stdout, options.url);
+    if (get.status === 404 || get.status === 410) {
+      await clearPartial(options.directory);
+      throw new FileDownloadError("http", get.status);
+    }
+    if (get.status >= 400) throw new FileDownloadError("http", get.status);
+    // A server ignoring Range can hit curl's one-byte limit (exit 63).
+    if (
+      ![200, 204, 206].includes(get.status) ||
+      (check.code !== 0 && !(get.status === 200 && check.code === 63))
+    ) {
+      throw new FileDownloadError("transfer");
+    }
+    if (get.meta.html) throw new FileDownloadError("webpage");
+    return curlDownload(options, part, null);
   }
   if (
     result.code !== 0 ||

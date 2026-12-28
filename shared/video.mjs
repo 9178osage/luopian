@@ -251,6 +251,10 @@ export function verifyArgs(file, output = "mp4") {
     file,
     ...(output === "mp3" ? ["-map", "0:a:0"] : ["-map", "0:V:0"]),
     ...(output === "mp4" ? ["-map", "0:a:0?"] : []),
+    // Any mapped audio track is forced empty, so its presence fails verification.
+    ...(output === "mp4-silent"
+      ? ["-map", "0:a?", "-frames:a", "0", "-abort_on", "empty_output_stream"]
+      : []),
     "-c",
     "copy",
     "-f",
@@ -306,7 +310,7 @@ export function classifyVerifyFailure(stderr) {
     return "unavailable";
   }
   if (
-    /invalid data found when processing input|moov atom not found|ebml header parsing failed|header missing|failed to find two consecutive mpeg audio frames|matches no streams|does not contain any stream|invalid nal unit|packet corrupt/i.test(
+    /invalid data found when processing input|moov atom not found|ebml header parsing failed|header missing|failed to find two consecutive mpeg audio frames|matches no streams|does not contain any stream|empty output (?:on )?stream|invalid nal unit|packet corrupt/i.test(
       stderr,
     )
   ) {

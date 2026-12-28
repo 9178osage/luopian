@@ -456,7 +456,7 @@ test(
 test("CLI checks each format's streams and allows MP4 sources without audio", (t) => {
   const expected = {
     mp4: ["-map", "0:V:0", "-map", "0:a:0?"],
-    "mp4-silent": ["-map", "0:V:0"],
+    "mp4-silent": ["-map", "0:V:0", "-map", "0:a?"],
     mp3: ["-map", "0:a:0"],
   };
   for (const [format, maps] of Object.entries(expected)) {
