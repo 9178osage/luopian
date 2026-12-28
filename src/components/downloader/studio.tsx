@@ -115,7 +115,9 @@ export function Studio() {
   const editRevision = useRef(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const { jobs, connection, refresh } = useDownloads(locale);
-  const activeAttempts = new Set(jobs.filter(isActive).map((job) => job.retryOf ?? job.id));
+  const activeAttempts = new Set(
+    jobs.filter((job) => isActive(job) || job.recovering).map((job) => job.retryOf ?? job.id),
+  );
   const preview = useVideoPreview(locale);
   const filesEnabled = typeof engine === "object" && engine.files;
   const aria2Available = typeof engine === "object" && engine.aria2;

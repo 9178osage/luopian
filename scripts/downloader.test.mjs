@@ -954,6 +954,74 @@ async function saveManifest(directory, id, saved) {
   await writeFile(path.join(directory, id, jobManifest), JSON.stringify(saved));
 }
 
+portable("unreadable manifests retry on backoff or foreground refresh without reloading healthy jobs", async () => {
+  const directory = await mkdtemp(path.join(temp, "restore-read-"));
+  const [healthy, delayed, locked] = [randomUUID(), randomUUID(), randomUUID()];
+  const now = Date.now();
+  for (const id of [healthy, delayed, locked]) {
+    await saveManifest(directory, id, {
+      schema: 1,
+      ownerPid: process.pid,
+      locale: "en",
+      finishedAt: now,
+      view: {
+        ...input(good),
+        id,
+        status: "error",
+        startedAt: now - 1000,
+        error: "Failed",
+        percent: null,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+      },
+    });
+  }
+  await mkdir(path.join(directory, randomUUID()));
+  await saveManifest(directory, randomUUID(), { schema: 0 });
+  await restoreIn(directory, `
+    import assert from "node:assert/strict";
+    import fs from "node:fs/promises";
+    import path from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const [healthy, delayed, locked] = ${JSON.stringify([healthy, delayed, locked])};
+    const reads = new Map();
+    let now = ${now};
+    Date.now = () => now;
+    const read = fs.readFile;
+    fs.readFile = async (file, ...args) => {
+      const id = path.basename(path.dirname(file));
+      const count = (reads.get(id) ?? 0) + 1;
+      reads.set(id, count);
+      if ((id === delayed && count === 1) || (id === locked && count <= 2)) {
+        throw Object.assign(new Error("I/O error"), { code: "EIO" });
+      }
+      return read(file, ...args);
+    };
+    syncBuiltinESMExports();
+    const engine = await import(${JSON.stringify(engineUrl)});
+    const first = await engine.listJobsSnapshot();
+    assert.deepEqual(first.jobs.map(job => job.id), [healthy]);
+    assert.equal(first.headers["x-luopian-pending-sync"], "1");
+    const poll = () => engine.listJobs({ verifyFiles: false });
+    await poll();
+    assert.equal(reads.get(delayed), 1);
+    now += 4000;
+    assert.equal((await poll()).length, 2);
+    assert.equal((await engine.getJob(delayed)).id, delayed);
+    now += 4000;
+    await poll();
+    assert.equal(reads.get(locked), 2);
+    const [a, b] = await Promise.all([engine.listJobsSnapshot(), engine.listJobsSnapshot()]);
+    assert.equal(a.jobs.length, 3);
+    assert.deepEqual(a, b);
+    assert.equal(a.headers["x-luopian-pending-sync"], undefined);
+    assert.equal(reads.get(healthy), 1);
+    assert.equal(reads.get(locked), 3);
+  `);
+});
+
 portable("restoring skips manifests whose visible fields have the wrong type", async () => {
   const directory = await mkdtemp(path.join(temp, "restore-"));
   const now = Date.now();
@@ -1941,6 +2009,8 @@ portable(
     const failed = await waitFor(started, (item) => item.status === "error");
     assert.ok(blockedAttempts >= 1);
     assert.equal(failed.status, "error");
+    assert.equal(failed.recovering, true);
+    await assert.rejects(engine.retryJob(started.id, "en"), { status: 409, message: /recovery/ });
     assert.equal(failed.resumable, undefined);
     assert.equal((await engine.openJobFile(started.id)).status, 404);
     const stagedName = `片段 [${good}].mp4`;
@@ -1952,6 +2022,7 @@ portable(
       await readFile(path.join(root, started.id, jobManifest), "utf8"),
     );
     assert.equal(pendingManifest.finishedAt, null);
+    assert.equal(pendingManifest.view.recovering, undefined);
     assert.equal(pendingManifest.ready?.filename, stagedName);
 
     failPublish = false;
@@ -1960,6 +2031,7 @@ portable(
     assert.equal(await recoveredResponse.text(), "synthetic video");
     const completed = await engine.getJob(started.id);
     assert.equal(completed?.status, "done");
+    assert.equal(completed.recovering, undefined);
     assert.equal(completed?.filename, stagedName);
     await assert.rejects(access(path.join(root, started.id, "transfer")), { code: "ENOENT" });
     const doneManifest = JSON.parse(
@@ -2072,6 +2144,9 @@ portable(
     const script = `const engine = await import(${JSON.stringify(engineUrl)});
 const jobs = await engine.listJobs();
 const byId = new Map(jobs.map((item) => [item.id, item]));
+const assert = await import("node:assert/strict");
+assert.equal(byId.get(${JSON.stringify(opaqueId)})?.recovering, true);
+await assert.rejects(engine.retryJob(${JSON.stringify(opaqueId)}, "en"), { status: 409 });
 const permHttp = (await engine.openJobFile(${JSON.stringify(permId)})).status;
 const opaqueHttp = (await engine.openJobFile(${JSON.stringify(opaqueId)})).status;
 const corruptHttp = (await engine.openJobFile(${JSON.stringify(corruptId)})).status;

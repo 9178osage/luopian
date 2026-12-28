@@ -144,6 +144,8 @@ type Store = {
   pending: Promise<JobView> | null;
   active: Job | null;
   loading: Promise<void> | null;
+  reloading?: Promise<void>;
+  unreadable: Map<string, { retryAt: number; delay: number }>;
   pruning: Promise<void> | null;
   pruneTimer: NodeJS.Timeout | null;
   mutations: Promise<void>;
@@ -152,11 +154,12 @@ type Store = {
   shuttingDown: boolean;
 };
 
-const store = ((globalThis as typeof globalThis & { __luopianVideo?: Store }).__luopianVideo ??= {
+const store: Store = ((globalThis as typeof globalThis & { __luopianVideo?: Store }).__luopianVideo ??= {
   jobs: new Map(),
   pending: null,
   active: null,
   loading: null,
+  unreadable: new Map(),
   pruning: null,
   pruneTimer: null,
   mutations: Promise.resolve(),
@@ -166,6 +169,7 @@ const store = ((globalThis as typeof globalThis & { __luopianVideo?: Store }).__
 });
 // Vite can retain an older queue in the same process while reloading this module.
 store.mutations ??= Promise.resolve();
+store.unreadable ??= new Map();
 store.pump ??= null;
 store.pruneTimer ??= null;
 store.nextQueueOrder ??=
@@ -368,6 +372,7 @@ const isText = (value: unknown): value is string => typeof value === "string";
 function validViewFields(view: JobView) {
   return (
     ["queued", "running", "canceling", "done", "error", "canceled"].includes(view.status) &&
+    view.recovering === undefined &&
     (view.stage === undefined || JOB_STAGES.includes(view.stage)) &&
     (view.track === undefined ||
       (typeof view.track === "object" &&
@@ -392,13 +397,15 @@ function validViewFields(view: JobView) {
   );
 }
 
-async function readManifest(dir: string, id: string): Promise<SavedJob | null> {
-  if (!JOB_ID.test(id)) return null;
+type ManifestRead = SavedJob | "missing" | "invalid" | "unreadable";
+
+async function readManifest(dir: string, id: string): Promise<ManifestRead> {
+  if (!JOB_ID.test(id)) return "invalid";
   try {
-    if (!(await lstat(dir)).isDirectory()) return null;
+    if (!(await lstat(dir)).isDirectory()) return "invalid";
     const marker = path.join(dir, manifest);
     const details = await lstat(marker);
-    if (!details.isFile() || details.size > 8192) return null;
+    if (!details.isFile() || details.size > 8192) return "invalid";
     const saved = JSON.parse(await readFile(marker, "utf8")) as SavedJob;
     const view = saved?.view;
     const file = view?.file;
@@ -428,7 +435,7 @@ async function readManifest(dir: string, id: string): Promise<SavedJob | null> {
       !Number.isFinite(view.startedAt) ||
       view.startedAt <= 0
     )
-      return null;
+      return "invalid";
 
     if (view.status === "queued") {
       const order = saved.queueOrder;
@@ -437,23 +444,23 @@ async function readManifest(dir: string, id: string): Promise<SavedJob | null> {
         Number.isSafeInteger(order) &&
         order > 0
         ? saved
-        : null;
+        : "invalid";
     }
     if (view.status === "running" || view.status === "canceling") {
-      return saved.finishedAt === null ? saved : null;
+      return saved.finishedAt === null ? saved : "invalid";
     }
-    if (!["done", "error", "canceled"].includes(view.status)) return null;
+    if (!["done", "error", "canceled"].includes(view.status)) return "invalid";
     if (saved.ready !== undefined) {
       return view.status === "error" && saved.finishedAt === null && validReady(saved.ready, view)
         ? saved
-        : null;
+        : "invalid";
     }
     if (
       typeof saved.finishedAt !== "number" ||
       !Number.isFinite(saved.finishedAt) ||
       saved.finishedAt < view.startedAt
     )
-      return null;
+      return "invalid";
     if (
       view.status === "done" &&
       (!validOutputFilename(view.filename, view) ||
@@ -461,10 +468,13 @@ async function readManifest(dir: string, id: string): Promise<SavedJob | null> {
         view.bytes < (file ? 0 : 1) ||
         !Number.isSafeInteger(view.bytes))
     )
-      return null;
+      return "invalid";
     return saved;
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (!code) return "invalid";
+    if (code === "ENOENT") return "missing";
+    return "unreadable";
   }
 }
 
@@ -954,6 +964,7 @@ function needsSync(job: Job) {
 }
 
 export function hasPendingSync() {
+  if (store.unreadable.size) return true;
   for (const job of store.jobs.values()) {
     if (needsSync(job)) return true;
   }
@@ -972,20 +983,18 @@ async function syncJob(job: Job, forcePersist: boolean) {
   });
 }
 
-async function loadJobs() {
-  let entries;
-  try {
-    entries = await readdir(root, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
-  }
-
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const dir = path.join(root, entry.name);
-    const saved = await readManifest(dir, entry.name);
-    if (!saved) continue;
+async function restoreJobs(ids: string[]) {
+  for (const id of ids) {
+    if (store.jobs.has(id)) continue;
+    const dir = path.join(root, id);
+    const saved = await readManifest(dir, id);
+    if (saved === "unreadable") {
+      const delay = Math.min((store.unreadable.get(id)?.delay ?? 2000) * 2, 60_000);
+      store.unreadable.set(id, { retryAt: Date.now() + delay, delay });
+      continue;
+    }
+    store.unreadable.delete(id);
+    if (typeof saved === "string") continue;
     const job = createJob(saved, dir);
     if (job.view.status === "queued") {
       if (job.ownerPid !== process.pid && ownerIsAlive(job.ownerPid)) continue;
@@ -1000,8 +1009,19 @@ async function loadJobs() {
       if (ownerIsAlive(job.ownerPid)) continue;
       await applyRecovery(job, await recoverCompletedOutput(job));
     }
-    store.jobs.set(entry.name, job);
+    store.jobs.set(id, job);
   }
+}
+
+async function loadJobs() {
+  let entries;
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  await restoreJobs(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
 }
 
 async function pruneJobs() {
@@ -1012,7 +1032,8 @@ async function pruneJobs() {
     if (job.finishedAt >= cutoff && ++kept <= keepCount) continue;
     const saved = await readManifest(job.dir, job.view.id);
     if (job.finishedAt === null || store.jobs.get(job.view.id) !== job) continue;
-    if (saved) {
+    if (saved === "unreadable") continue;
+    if (typeof saved !== "string") {
       try {
         await rm(job.dir, { recursive: true, force: true });
       } catch {
@@ -1057,12 +1078,26 @@ function armPruneTimer() {
 
 let lastSweep = 0;
 
-async function ready() {
+async function ready(refresh = false) {
+  const firstLoad = !store.loading;
   store.loading ??= loadJobs().catch((error: unknown) => {
     store.loading = null;
     throw error;
   });
   await store.loading;
+  if (!firstLoad && !store.reloading && store.unreadable.size) {
+    const now = Date.now();
+    const due = [...store.unreadable]
+      .filter(([, pending]) => refresh || now >= pending.retryAt)
+      .map(([id]) => id);
+    if (due.length) {
+      store.reloading = restoreJobs(due).finally(() => {
+        store.reloading = undefined;
+        lastSweep = 0;
+      });
+    }
+  }
+  if (store.reloading) await store.reloading;
   if (Date.now() - lastSweep >= 60_000) {
     lastSweep = Date.now();
     await schedulePrune();
@@ -2130,7 +2165,7 @@ function hasExpired(job: Job, now = Date.now()) {
  * the body always comes with x-luopian-expires-in.
  */
 export async function listJobsSnapshot({ verifyFiles = true }: { verifyFiles?: boolean } = {}) {
-  await ready();
+  await ready(verifyFiles);
   let finished = 0;
   const recent = [...store.jobs.values()]
     .filter((job) => job.view.status !== "queued")
@@ -2208,7 +2243,8 @@ export async function retryJob(id: string, lang?: unknown) {
   return mutate(async () => {
     const original = await findJob(id);
     if (!original) return null;
-    const status = (await currentView(original)).status;
+    const { status, recovering } = await currentView(original);
+    if (recovering) throw new DownloadError(downloadMessages(locale).recovering, 409);
     if (status !== "error" && status !== "canceled") {
       throw new DownloadError(downloadMessages(locale).cannotRetry, 409);
     }
@@ -2216,7 +2252,10 @@ export async function retryJob(id: string, lang?: unknown) {
     const activeRetry = [...store.jobs.values()].find(
       (job) => job.finishedAt === null && (job.view.retryOf ?? job.view.id) === retryOf,
     );
-    if (activeRetry) return activeRetry.view;
+    if (activeRetry) {
+      if (isRecovering(activeRetry)) throw new DownloadError(downloadMessages(locale).recovering, 409);
+      return activeRetry.view;
+    }
     requireCapacity(1, locale);
     if (
       status === "error" &&
@@ -2293,8 +2332,13 @@ async function locateFile(job: Job) {
   }
 }
 
-async function currentView(job: Job, verifyFiles = true) {
+function isRecovering(job: Job) {
+  return job.recoveryPending || Boolean(job.ready);
+}
+
+async function currentView(job: Job, verifyFiles = true): Promise<JobView> {
   await syncJob(job, false);
+  if (isRecovering(job)) return { ...job.view, recovering: true };
   if (job.view.status === "done") {
     const fresh =
       !verifyFiles &&

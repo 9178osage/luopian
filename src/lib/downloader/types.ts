@@ -17,6 +17,8 @@ export type JobView = {
   output?: Output;
   file?: FileDownloader;
   resumable?: boolean;
+  // Only exposed while restoring or publishing; never persisted in schema 1.
+  recovering?: true;
   retryOf?: string;
   status: JobStatus;
   stage?: JobStage;

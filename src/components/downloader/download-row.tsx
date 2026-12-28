@@ -63,7 +63,7 @@ export function DownloadRow({
         ? `${text.stages[job.stage]} (${job.track.current}/${job.track.total})`
         : text.stages[job.stage]
       : null;
-  const statusLabel = stageLabel ?? text.status[job.status];
+  const statusLabel = job.recovering ? text.recovering : (stageLabel ?? text.status[job.status]);
   const stats = [
     job.percent == null ? stageLabel : `${Math.floor(job.percent)}%`,
     job.speed,
@@ -86,7 +86,7 @@ export function DownloadRow({
             <span
               className={cn(
                 job.status === "done" && "text-accent",
-                job.status === "error" && "text-danger",
+                job.status === "error" && !job.recovering && "text-danger",
               )}
             >
               {statusLabel}
@@ -117,7 +117,7 @@ export function DownloadRow({
             {text.cancel}
           </Button>
         )}
-        {(job.status === "error" || job.status === "canceled") && (
+        {!job.recovering && (job.status === "error" || job.status === "canceled") && (
           <div className="flex flex-wrap items-center gap-1">
             <Button type="button" variant="quiet" size="sm" onClick={onRefill}>
               {text.refill}
@@ -147,7 +147,7 @@ export function DownloadRow({
           {stats && <p className="mt-1.5 text-right text-xs tabular-nums text-muted">{stats}</p>}
         </div>
       )}
-      {job.status === "error" && job.error && (
+      {job.status === "error" && !job.recovering && job.error && (
         <p className="mt-3 break-words text-sm text-danger">{job.error}</p>
       )}
       {error && (
