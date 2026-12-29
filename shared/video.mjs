@@ -108,16 +108,32 @@ export function extractVideoUrls(raw) {
   return extractDownloadUrls(raw, false);
 }
 
-const HARD_CJK_STOP = /[。！？；…]/;
+const FILE_EXT = /(?:\.[A-Za-z][A-Za-z0-9]{0,9}|\.7z)$/i;
+
+/** @param {string} text */
+function hasUnmatchedCloser(text) {
+  for (const [open, close] of [
+    ["(", ")"],
+    ["（", "）"],
+    ["[", "]"],
+  ]) {
+    if (text.endsWith(close) && text.split(close).length > text.split(open).length) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
- * Strips trailing Chinese share-message copy from a URL candidate while
- * preserving Chinese punctuation that belongs inside a filename, path, or query.
+ * Strips unmistakable trailing Chinese share-message copy from a URL candidate
+ * while prioritizing preservation of Chinese punctuation inside paths and query
+ * parameters (e.g. `/2026，春，海报.zip`, `/a.zip?name=2026，最终版`, `/a.zip?name=报告！最终版`).
  * @param {string} candidate
  */
 function trimCjkShareTail(candidate) {
   const schemeEnd = candidate.indexOf("://");
   if (schemeEnd === -1) return candidate;
+  const queryIndex = candidate.indexOf("?", schemeEnd + 3);
   const punctPattern = /[，。！？、；：…]/g;
   punctPattern.lastIndex = schemeEnd + 3;
   for (let match = punctPattern.exec(candidate); match; match = punctPattern.exec(candidate)) {
@@ -126,22 +142,37 @@ function trimCjkShareTail(candidate) {
     const punct = match[0];
     const tail = candidate.slice(index + 1);
     if (!tail) return before;
-    const beforeHasExt = /\.[A-Za-z0-9]{1,10}$/.test(before);
+    if (hasUnmatchedCloser(before)) return before;
     // URL path or query structure continues after this punctuation.
     if (/[/?&=]/.test(tail)) continue;
-    // The segment immediately after this punctuation ends in a file extension
-    // (e.g. `/旅行，夏天.zip`, `/照片：春游.jpg`, `/旅行，夏天.zip。请查收`).
+    const inQuery = queryIndex !== -1 && index > queryIndex;
+    const beforeHasExt = !inQuery && FILE_EXT.test(before);
+    // Path filename continues through one or more punctuation marks to a file extension
+    // (e.g. `/2026，春，海报.zip`, `/2026，春，海报.zip。请查收`, `/照片：春游.jpg，发给你了`).
     if (
-      !(punct === "。" && beforeHasExt) &&
-      /^[^，。！？、；：…]*\.[A-Za-z0-9]{1,10}(?:$|[，。！？、；：…])/.test(tail)
+      !inQuery &&
+      !beforeHasExt &&
+      /^[^。]*\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z)(?:$|[，。！？、；：…])/i.test(tail)
     ) {
       continue;
     }
-    if (HARD_CJK_STOP.test(punct) || beforeHasExt || /[A-Za-z0-9_)\]）-]$/.test(before)) {
+    if (beforeHasExt || punct === "。" || punct === "…") {
       return before;
     }
   }
   return candidate;
+}
+
+/** @param {string} candidate @param {boolean} includeFiles */
+function normalizeExtractedCandidate(candidate, includeFiles) {
+  const direct = normalizeVideoUrl(candidate) ?? (includeFiles ? normalizeFileUrl(candidate) : null);
+  if (direct) return direct;
+  // Video URLs never contain unencoded CJK punctuation in their canonical ID/part
+  // parameters, so retry video normalization before the first CJK punctuation mark
+  // (e.g. `https://youtu.be/abcDEF123_9，快看`, `https://www.bilibili.com/video/BV1bK411W797，快看`).
+  const firstCjk = candidate.search(/[，。！？、；：…]/);
+  if (firstCjk > 0) return normalizeVideoUrl(candidate.slice(0, firstCjk));
+  return null;
 }
 
 /** @param {unknown} raw @param {boolean} [includeFiles] @returns {string[]} */
@@ -152,9 +183,7 @@ export function extractDownloadUrls(raw, includeFiles = true) {
   for (const line of raw.split(/\r?\n|[,，、；;。！？…](?=[^\s/?&=]*https?:\/\/)/i)) {
     const whole = line.trim();
     if (/^https?:\/\/[^\s<>"'{}「」『』【】《》〈〉]+$/i.test(whole)) {
-      const candidate = trimCjkShareTail(whole);
-      const url =
-        normalizeVideoUrl(candidate) ?? (includeFiles ? normalizeFileUrl(candidate) : null);
+      const url = normalizeExtractedCandidate(trimCjkShareTail(whole), includeFiles);
       if (url) {
         urls.add(url);
         continue;
@@ -173,8 +202,7 @@ export function extractDownloadUrls(raw, includeFiles = true) {
           candidate = candidate.slice(0, -1);
         }
       }
-      const url =
-        normalizeVideoUrl(candidate) ?? (includeFiles ? normalizeFileUrl(candidate) : null);
+      const url = normalizeExtractedCandidate(candidate, includeFiles);
       if (url) urls.add(url);
     }
   }

@@ -21,7 +21,7 @@ import {
   safeFilename,
 } from "../shared/direct-download.mjs";
 import { processIsAlive } from "../shared/process-lifetime.mjs";
-import { extractDownloadUrls, normalizeFileUrl } from "../shared/video.mjs";
+import { extractDownloadUrls, normalizeFileUrl, normalizeVideoUrl } from "../shared/video.mjs";
 
 const exec = promisify(execFile);
 const tools = resolveTools();
@@ -106,9 +106,13 @@ test("recognizes video and file URLs without treating known video playlists as f
     "https://example.org/照片：春游.jpg",
     "https://example.org/a.zip?name=报告，最终版&part=2",
     "https://example.org/a.zip?name=报告，最终版",
+    "https://example.org/a.zip?name=2026，最终版",
+    "https://example.org/a.zip?name=报告！最终版",
     "https://example.org/目录，一/文档：二.pdf",
     "https://example.org/报告！最终版.pdf",
     "https://example.org/2026，夏天.zip",
+    "https://example.org/2026，春，海报.zip",
+    "https://example.org/v1.2，海报.zip",
     "https://example.org/旅行%EF%BC%8C夏天.zip",
   ]) {
     assert.deepEqual(extractDownloadUrls(rawUrl), [normalizeFileUrl(rawUrl)], rawUrl);
@@ -118,12 +122,19 @@ test("recognizes video and file URLs without treating known video playlists as f
   ]);
   for (const [shareInput, expected] of [
     ["https://example.org/旅行，夏天.zip。请查收", "https://example.org/旅行，夏天.zip"],
+    ["https://example.org/2026，春，海报.zip。请查收", "https://example.org/2026，春，海报.zip"],
     ["https://example.org/照片：春游.jpg，发给你了", "https://example.org/照片：春游.jpg"],
     ["https://example.org/a.zip?name=报告，最终版。请查收", "https://example.org/a.zip?name=报告，最终版"],
-    ["https://example.org/a.zip?token=123，请查收", "https://example.org/a.zip?token=123"],
+    ["https://example.org/a.zip?token=123。请查收", "https://example.org/a.zip?token=123"],
     ["下载 https://example.org/旅行，夏天.zip。请查收", "https://example.org/旅行，夏天.zip"],
+    ["https://www.bilibili.com/video/BV1bK411W797，快看", "https://www.bilibili.com/video/BV1bK411W797"],
+    ["https://www.youtube.com/watch?v=abcDEF123_9，快看", "https://www.youtube.com/watch?v=abcDEF123_9"],
   ]) {
-    assert.deepEqual(extractDownloadUrls(shareInput), [normalizeFileUrl(expected)], shareInput);
+    assert.deepEqual(
+      extractDownloadUrls(shareInput),
+      [normalizeVideoUrl(expected) ?? normalizeFileUrl(expected)],
+      shareInput,
+    );
   }
   assert.deepEqual(extractDownloadUrls("https://example.org/a.zip。请看https://example.org/b.zip"), [
     "https://example.org/a.zip",
@@ -1404,34 +1415,45 @@ test(
   { skip: curlMissing },
   async (t) => {
     const requested = [];
+    const routes = new Map([
+      ["/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip", "summer-zip-bytes"],
+      [
+        "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2",
+        "final-report-bytes",
+      ],
+      ["/a.zip?name=2026%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88", "query-2026-final-bytes"],
+      ["/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%81%E6%9C%80%E7%BB%88%E7%89%88", "query-excl-final-bytes"],
+      ["/2026%EF%BC%8C%E6%98%A5%EF%BC%8C%E6%B5%B7%E6%8A%A5.zip", "spring-poster-zip-bytes"],
+      // Decoy 200 responses on truncated targets prove nothing gets trimmed prematurely.
+      ["/2026", "DECOY-TRUNCATED-2026"],
+      ["/a.zip?name=2026", "DECOY-TRUNCATED-NAME-2026"],
+      ["/a.zip?name=%E6%8A%A5%E5%91%8A", "DECOY-TRUNCATED-REPORT"],
+    ]);
     const server = await fixture(t, (req, res) => {
       requested.push(req.url);
-      if (req.url === "/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip") {
-        return res.end("summer-zip-bytes");
-      }
-      if (
-        req.url ===
-        "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2"
-      ) {
-        return res.end("final-report-bytes");
-      }
+      const body = routes.get(req.url);
+      if (body) return res.end(body);
       res.writeHead(404).end();
     });
     if (!server) return;
     const base = new URL(server.url).origin;
-    await exec(
-      process.execPath,
-      [cli, "-o", server.directory, `${base}/旅行，夏天.zip`],
-      { env },
-    );
+    const sub1 = path.join(server.directory, "q1");
+    const sub2 = path.join(server.directory, "q2");
+    await exec(process.execPath, [cli, "-o", server.directory, `${base}/旅行，夏天.zip`], { env });
     await exec(
       process.execPath,
       [cli, "-o", server.directory, `${base}/a.zip?name=报告，最终版&part=2`],
       { env },
     );
+    await exec(process.execPath, [cli, "-o", sub1, `${base}/a.zip?name=2026，最终版`], { env });
+    await exec(process.execPath, [cli, "-o", sub2, `${base}/a.zip?name=报告！最终版`], { env });
+    await exec(process.execPath, [cli, "-o", server.directory, `${base}/2026，春，海报.zip`], { env });
     assert.deepEqual(requested, [
       "/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip",
       "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2",
+      "/a.zip?name=2026%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88",
+      "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%81%E6%9C%80%E7%BB%88%E7%89%88",
+      "/2026%EF%BC%8C%E6%98%A5%EF%BC%8C%E6%B5%B7%E6%8A%A5.zip",
     ]);
     assert.equal(
       await readFile(path.join(server.directory, "旅行，夏天.zip"), "utf8"),
@@ -1440,6 +1462,12 @@ test(
     assert.equal(
       await readFile(path.join(server.directory, "a.zip"), "utf8"),
       "final-report-bytes",
+    );
+    assert.equal(await readFile(path.join(sub1, "a.zip"), "utf8"), "query-2026-final-bytes");
+    assert.equal(await readFile(path.join(sub2, "a.zip"), "utf8"), "query-excl-final-bytes");
+    assert.equal(
+      await readFile(path.join(server.directory, "2026，春，海报.zip"), "utf8"),
+      "spring-poster-zip-bytes",
     );
   },
 );

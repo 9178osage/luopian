@@ -2159,24 +2159,21 @@ async function refreshCachedResult<Result extends JobView | JobView[]>(
   const latest = async (view: JobView): Promise<JobView> => {
     const job = store.jobs.get(view.id);
     if (job && !hasExpired(job)) return currentView(job, true);
-    if (view.status === "done") {
-      const missing: JobView = {
-        ...view,
-        status: "error",
-        percent: null,
-        speed: null,
-        eta: null,
-        filename: null,
-        bytes: null,
-        error: downloadMessages(locale).missingFile,
-      };
-      delete missing.resumable;
-      delete missing.stage;
-      delete missing.track;
-      delete missing.recovering;
-      return missing;
-    }
-    return view;
+    const expired: JobView = {
+      ...view,
+      status: "error",
+      percent: null,
+      speed: null,
+      eta: null,
+      filename: null,
+      bytes: null,
+      error: downloadMessages(locale).missingJob,
+    };
+    delete expired.resumable;
+    delete expired.stage;
+    delete expired.track;
+    delete expired.recovering;
+    return expired;
   };
   if (Array.isArray(result)) {
     return (await Promise.all(result.map(latest))) as Result;

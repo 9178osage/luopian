@@ -4880,3 +4880,121 @@ portable(
     assert.equal((await engine.openJobFile(singleDone.id, "en")).status, 404);
   },
 );
+
+portable(
+  "replaying a pruned requestId returns an explicit expired error without restarting the job",
+  async () => {
+    const directory = await mkdtemp(path.join(temp, "pruned-replay-"));
+    const future = Date.now() + 60_000;
+    for (let index = 0; index < 100; index++) {
+      const id = randomUUID();
+      await saveManifest(directory, id, {
+        schema: 1,
+        ownerPid: process.pid,
+        locale: "en",
+        finishedAt: future + index,
+        view: {
+          ...input(good),
+          id,
+          status: "canceled",
+          percent: null,
+          speed: null,
+          eta: null,
+          filename: null,
+          bytes: null,
+          error: null,
+          startedAt: future - 1000 + index,
+        },
+      });
+    }
+
+    const script = `import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { setTimeout as sleep } from "node:timers/promises";
+fs.statfs = async () => ({ bavail: 1_000_000n, bsize: 4096n });
+syncBuiltinESMExports();
+const engine = await import(${JSON.stringify(engineUrl)});
+const batchReq = "pruned-batch-" + randomUUID();
+const [batchJob] = await engine.enqueueJobs({
+  urls: [${JSON.stringify(video(good))}],
+  output: "mp4",
+  requestId: batchReq,
+  lang: "en",
+});
+while ((await engine.getJob(batchJob.id)) !== null) await sleep(25);
+assert.equal((await engine.openJobFile(batchJob.id, "en")).status, 404);
+
+const singleReq = "pruned-single-" + randomUUID();
+const singleJob = await engine.startJob({
+  url: ${JSON.stringify(video(good))},
+  quality: "best",
+  requestId: singleReq,
+  lang: "en",
+});
+while ((await engine.getJob(singleJob.id)) !== null) await sleep(25);
+assert.equal((await engine.openJobFile(singleJob.id, "en")).status, 404);
+
+const [replayedBatchEn] = await engine.enqueueJobs({
+  urls: [${JSON.stringify(video(good))}],
+  output: "mp4",
+  requestId: batchReq,
+  lang: "en",
+});
+const [replayedBatchZh] = await engine.enqueueJobs({
+  urls: [${JSON.stringify(video(good))}],
+  output: "mp4",
+  requestId: batchReq,
+  lang: "zh",
+});
+const replayedSingleEn = await engine.startJob({
+  url: ${JSON.stringify(video(good))},
+  quality: "best",
+  requestId: singleReq,
+  lang: "en",
+});
+const replayedSingleZh = await engine.startJob({
+  url: ${JSON.stringify(video(good))},
+  quality: "best",
+  requestId: singleReq,
+  lang: "zh",
+});
+const listed = await engine.listJobs();
+await engine.shutdownDownloads();
+console.log(JSON.stringify({
+  batchId: batchJob.id,
+  singleId: singleJob.id,
+  replayedBatchEn,
+  replayedBatchZh,
+  replayedSingleEn,
+  replayedSingleZh,
+  listedCount: listed.length,
+}));`;
+
+    const { stdout } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: { ...process.env, LUOPIAN_ROOT: directory, LUOPIAN_SINGLE_INSTANCE: "1" },
+        timeout: 15000,
+      },
+    );
+    const result = JSON.parse(stdout);
+    assert.equal(result.listedCount, 100);
+    assert.equal(result.replayedBatchEn.id, result.batchId);
+    assert.equal(result.replayedBatchEn.status, "error");
+    assert.equal(result.replayedBatchEn.percent, null);
+    assert.equal(result.replayedBatchEn.filename, null);
+    assert.equal(result.replayedBatchEn.bytes, null);
+    assert.match(result.replayedBatchEn.error, /expired or could not be recovered/i);
+    assert.match(result.replayedBatchZh.error, /任务已过期或无法恢复/);
+    assert.equal(result.replayedSingleEn.id, result.singleId);
+    assert.equal(result.replayedSingleEn.status, "error");
+    assert.equal(result.replayedSingleEn.percent, null);
+    assert.equal(result.replayedSingleEn.filename, null);
+    assert.equal(result.replayedSingleEn.bytes, null);
+    assert.match(result.replayedSingleEn.error, /expired or could not be recovered/i);
+    assert.match(result.replayedSingleZh.error, /任务已过期或无法恢复/);
+  },
+);
