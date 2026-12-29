@@ -36,6 +36,7 @@ export const Route = createFileRoute("/api/jobs")({
           quality?: unknown;
           output?: unknown;
           accelerate?: unknown;
+          requestId?: unknown;
           lang?: unknown;
         } = input;
         const locale = parseLocale(body.lang ?? new URL(request.url).searchParams.get("lang"));

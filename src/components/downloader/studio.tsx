@@ -26,6 +26,22 @@ import { VideoPreviewCard } from "./video-preview";
 const QUALITIES = ["best", "hd1080"] as const;
 type JobAction = "cancel" | "retry";
 
+type PendingRequest = { key: string; id: string };
+
+function createRequestId() {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+  );
+}
+
+function getOrCreateRequestId(ref: { current: PendingRequest | null }, key: string) {
+  if (ref.current?.key === key) return ref.current.id;
+  const id = createRequestId();
+  ref.current = { key, id };
+  return id;
+}
+
 async function responseJson<Result>(response: Response, fallback: string): Promise<Result> {
   if (response.ok) return response.json();
   const data = (await response.json().catch(() => null)) as { error?: string } | null;
@@ -99,7 +115,7 @@ export function Studio() {
   const [engine, setEngine] = useState<EngineInfo | "checking" | "unavailable">("checking");
   const [engineRevision, setEngineRevision] = useState(0);
   const [pending, setPending] = useState<{
-    action: "start" | "cover" | JobAction;
+    action: "start" | "cover" | "redownload" | JobAction;
     id?: string;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -113,10 +129,16 @@ export function Studio() {
   }
   const mutation = useRef(false);
   const editRevision = useRef(0);
+  const submitRequest = useRef<PendingRequest | null>(null);
+  const coverRequest = useRef<PendingRequest | null>(null);
+  const redownloadRequest = useRef<PendingRequest | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const { jobs, connection, refresh } = useDownloads(locale);
   const activeAttempts = new Set(
     jobs.filter((job) => isActive(job) || job.recovering).map((job) => job.retryOf ?? job.id),
+  );
+  const succeededAttempts = new Set(
+    jobs.filter((job) => job.status === "done").map((job) => job.retryOf ?? job.id),
   );
   const preview = useVideoPreview(locale);
   const filesEnabled = typeof engine === "object" && engine.files;
@@ -224,6 +246,18 @@ export function Studio() {
       return;
     }
     const submittedRevision = editRevision.current;
+    const selectedQuality = outputUsesQuality(output) ? quality : "best";
+    const accelerated = hasFiles && aria2Available && accelerate;
+    const requestId = getOrCreateRequestId(
+      submitRequest,
+      JSON.stringify({
+        revision: submittedRevision,
+        urls: queueUrls,
+        output,
+        quality: selectedQuality,
+        accelerate: accelerated,
+      }),
+    );
     mutation.current = true;
     setPending({ action: "start" });
     setError(null);
@@ -235,11 +269,13 @@ export function Studio() {
           urls: queueUrls,
           output,
           quality: outputUsesQuality(output) ? quality : undefined,
-          accelerate: hasFiles && aria2Available && accelerate,
+          accelerate: accelerated,
+          requestId,
           lang: locale,
         }),
         signal: abortSignalTimeout(12000),
       });
+      if (response.ok || response.status < 500) submitRequest.current = null;
       refresh(await responseJson<JobView[]>(response, text.cantStart));
       if (editRevision.current === submittedRevision) changeSource("");
     } catch (cause) {
@@ -253,6 +289,8 @@ export function Studio() {
 
   async function downloadPreviewCover() {
     if (!preview.result || !canQueue || !videoReady || mutation.current) return;
+    const coverUrl = preview.result.details.url;
+    const requestId = getOrCreateRequestId(coverRequest, coverUrl);
     mutation.current = true;
     setPending({ action: "cover" });
     setError(null);
@@ -261,15 +299,58 @@ export function Studio() {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          urls: [preview.result.details.url],
+          urls: [coverUrl],
           output: "cover",
+          requestId,
           lang: locale,
         }),
         signal: abortSignalTimeout(12000),
       });
+      if (response.ok || response.status < 500) coverRequest.current = null;
       refresh(await responseJson<JobView[]>(response, text.cantStart));
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
+      refresh();
+    } finally {
+      mutation.current = false;
+      setPending(null);
+    }
+  }
+
+  async function redownloadJob(job: JobView) {
+    if (!canQueue || mutation.current) return;
+    const requestId = getOrCreateRequestId(redownloadRequest, job.id);
+    mutation.current = true;
+    setPending({ action: "redownload", id: job.id });
+    setJobError(null);
+    try {
+      const response = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(
+          job.file
+            ? {
+                urls: [job.url],
+                accelerate: job.file === "aria2",
+                requestId,
+                lang: locale,
+              }
+            : {
+                urls: [job.url],
+                output: job.output ?? "mp4",
+                quality: outputUsesQuality(job.output ?? "mp4") ? job.quality : undefined,
+                requestId,
+                lang: locale,
+              },
+        ),
+        signal: abortSignalTimeout(12000),
+      });
+      if (response.ok || response.status < 500) redownloadRequest.current = null;
+      refresh(await responseJson<JobView[]>(response, text.cantStart));
+    } catch (cause) {
+      const message =
+        cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart;
+      setJobError({ id: job.id, message });
       refresh();
     } finally {
       mutation.current = false;
@@ -560,14 +641,22 @@ export function Studio() {
                 locale={locale}
                 busy={pending !== null}
                 retrying={pending?.action === "retry" && pending.id === job.id}
+                redownloading={pending?.action === "redownload" && pending.id === job.id}
+                retriedDone={
+                  (job.status === "error" || job.status === "canceled") &&
+                  succeededAttempts.has(job.retryOf ?? job.id)
+                }
                 canRetry={
                   canQueue &&
                   !activeAttempts.has(job.retryOf ?? job.id) &&
+                  !succeededAttempts.has(job.retryOf ?? job.id) &&
                   (job.file ? fileReady : videoReady)
                 }
+                canRedownload={canQueue && (job.file ? fileReady : videoReady)}
                 error={jobError?.id === job.id ? jobError.message : undefined}
                 onCancel={() => void updateJob(job.id, "cancel")}
                 onRetry={() => void updateJob(job.id, "retry")}
+                onRedownload={() => void redownloadJob(job)}
                 onRefill={() => {
                   changeSource(job.url);
                   if (job.file) setAccelerate(job.file === "aria2");

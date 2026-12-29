@@ -28,21 +28,29 @@ export function DownloadRow({
   locale,
   busy,
   retrying,
+  redownloading,
+  retriedDone,
   canRetry,
+  canRedownload,
   error,
   onCancel,
   onRefill,
   onRetry,
+  onRedownload,
 }: {
   job: JobView;
   locale: Locale;
   busy: boolean;
   retrying: boolean;
+  redownloading: boolean;
+  retriedDone: boolean;
   canRetry: boolean;
+  canRedownload: boolean;
   error: string | undefined;
   onCancel: () => void;
   onRefill: () => void;
   onRetry: () => void;
+  onRedownload: () => void;
 }) {
   const text = copy(locale);
   const active = isActive(job);
@@ -96,6 +104,12 @@ export function DownloadRow({
             {job.output && ` · ${text.outputs[job.output]}`}
             {!job.file && outputUsesQuality(job.output ?? "mp4") && ` · ${text[job.quality]}`}
             {job.bytes != null && ` · ${formatBytes(job.bytes)}`}
+            {retriedDone && !job.recovering && (
+              <>
+                {" · "}
+                <span className="text-accent">{text.retriedDone}</span>
+              </>
+            )}
           </p>
         </div>
         {job.status === "done" && job.filename && (
@@ -122,9 +136,21 @@ export function DownloadRow({
             <Button type="button" variant="quiet" size="sm" onClick={onRefill}>
               {text.refill}
             </Button>
-            <Button type="button" variant="quiet" size="sm" disabled={!canRetry} onClick={onRetry}>
-              {retrying ? text.retrying : job.resumable ? text.resume : text.retry}
-            </Button>
+            {retriedDone ? (
+              <Button
+                type="button"
+                variant="quiet"
+                size="sm"
+                disabled={!canRedownload || redownloading}
+                onClick={onRedownload}
+              >
+                {redownloading ? text.redownloading : text.redownload}
+              </Button>
+            ) : (
+              <Button type="button" variant="quiet" size="sm" disabled={!canRetry} onClick={onRetry}>
+                {retrying ? text.retrying : job.resumable ? text.resume : text.retry}
+              </Button>
+            )}
           </div>
         )}
       </div>

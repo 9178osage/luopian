@@ -4554,3 +4554,261 @@ portable(
     assert.match(liveDone.error, /Live streams cannot be downloaded/i);
   },
 );
+
+portable(
+  "startup recovers jobs even when the new process reuses the previous owner PID",
+  async (t) => {
+    const stranger = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    t.after(() => stranger.kill());
+    const singleDir = await mkdtemp(path.join(temp, "same-pid-single-"));
+    const sharedDir = await mkdtemp(path.join(temp, "same-pid-shared-"));
+    const samePidLegacy = randomUUID();
+    const samePidOldInstance = randomUUID();
+    const samePidQueued = randomUUID();
+    const sharedSamePid = randomUUID();
+    const sharedLiveStranger = randomUUID();
+
+    const makeView = (id, status, url = video(good)) => ({
+      ...input(good),
+      url,
+      id,
+      status,
+      percent: null,
+      speed: null,
+      eta: null,
+      filename: null,
+      bytes: null,
+      error: null,
+      startedAt: Date.now() - 1000,
+    });
+
+    const script = `import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+const rootDir = process.env.LUOPIAN_ROOT;
+const jobs = JSON.parse(process.env.SEED_JOBS);
+for (const entry of jobs) {
+  await mkdir(path.join(rootDir, entry.id), { recursive: true });
+  await writeFile(path.join(rootDir, entry.id, ${JSON.stringify(jobManifest)}), JSON.stringify({
+    schema: 1,
+    ownerPid: entry.useSelfPid ? process.pid : entry.ownerPid,
+    ...(entry.ownerInstance ? { ownerInstance: entry.ownerInstance } : {}),
+    locale: "en",
+    finishedAt: null,
+    ...(entry.queueOrder !== undefined ? { queueOrder: entry.queueOrder } : {}),
+    view: entry.view,
+  }));
+}
+const engine = await import(${JSON.stringify(engineUrl)});
+const loaded = await engine.listJobs();
+const byId = new Map(loaded.map((job) => [job.id, job]));
+const manifests = {};
+for (const entry of jobs) {
+  if (byId.has(entry.id)) {
+    manifests[entry.id] = JSON.parse(await readFile(path.join(rootDir, entry.id, ${JSON.stringify(jobManifest)}), "utf8"));
+  }
+}
+await engine.shutdownDownloads();
+console.log(JSON.stringify({ loaded: loaded.map((j) => [j.id, j.status]), manifests }));`;
+
+    const { stdout: singleOut } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: {
+          ...process.env,
+          LUOPIAN_ROOT: singleDir,
+          LUOPIAN_SINGLE_INSTANCE: "1",
+          SEED_JOBS: JSON.stringify([
+            {
+              id: samePidLegacy,
+              useSelfPid: true,
+              view: makeView(samePidLegacy, "running"),
+            },
+            {
+              id: samePidOldInstance,
+              useSelfPid: true,
+              ownerInstance: randomUUID(),
+              view: makeView(samePidOldInstance, "running"),
+            },
+            {
+              id: samePidQueued,
+              useSelfPid: true,
+              ownerInstance: randomUUID(),
+              queueOrder: 1,
+              view: makeView(samePidQueued, "queued", video(hanging)),
+            },
+          ]),
+        },
+        timeout: 15000,
+      },
+    );
+    const singleParsed = JSON.parse(singleOut);
+    const singleById = new Map(singleParsed.loaded);
+    assert.equal(singleById.get(samePidLegacy), "error");
+    assert.equal(singleById.get(samePidOldInstance), "error");
+    assert.ok(["queued", "running"].includes(singleById.get(samePidQueued)));
+    assert.match(singleParsed.manifests[samePidQueued].ownerInstance ?? "", /^[0-9a-f-]{36}$/);
+
+    const { stdout: sharedOut } = await exec(
+      process.execPath,
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      {
+        env: {
+          ...process.env,
+          LUOPIAN_ROOT: sharedDir,
+          LUOPIAN_SINGLE_INSTANCE: "0",
+          SEED_JOBS: JSON.stringify([
+            {
+              id: sharedSamePid,
+              useSelfPid: true,
+              ownerInstance: randomUUID(),
+              view: makeView(sharedSamePid, "running"),
+            },
+            {
+              id: sharedLiveStranger,
+              useSelfPid: false,
+              ownerPid: stranger.pid,
+              ownerInstance: randomUUID(),
+              view: makeView(sharedLiveStranger, "running"),
+            },
+          ]),
+        },
+        timeout: 15000,
+      },
+    );
+    const sharedById = new Map(JSON.parse(sharedOut).loaded);
+    assert.equal(sharedById.get(sharedSamePid), "error");
+    assert.equal(sharedById.has(sharedLiveStranger), false);
+  },
+);
+
+portable(
+  "blocks retrying an old failed job once a retry has succeeded until the output disappears",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const short = "https://b23.tv/retriedOnce";
+    let attempts = 0;
+    t.mock.method(globalThis, "fetch", async () =>
+      attempts++ === 0
+        ? new Response(null, { status: 404 })
+        : new Response(null, { status: 302, headers: { Location: biliPart } }),
+    );
+    const [failed] = await engine.enqueueJobs({ urls: [short], quality: "best", lang: "en" });
+    await waitFor(failed, (item) => item.status === "error");
+
+    const retried = await engine.retryJob(failed.id, "en");
+    const completed = await waitFor(retried, (item) => item.status === "done");
+    assert.equal(completed.retryOf, failed.id);
+
+    await assert.rejects(engine.retryJob(failed.id, "en"), {
+      status: 409,
+      message: /already succeeded/i,
+    });
+    await assert.rejects(engine.retryJob(failed.id, "zh"), {
+      status: 409,
+      message: /已重试成功/,
+    });
+
+    await rm(path.join(root, completed.id, "files", completed.filename));
+    const reRetried = await engine.retryJob(failed.id, "en");
+    assert.equal(reRetried.retryOf, failed.id);
+    assert.notEqual(reRetried.id, completed.id);
+    await waitFor(reRetried, (item) => item.status === "done");
+  },
+);
+
+portable(
+  "enqueueJobs and startJob deduplicate matching requestId retries and reject mismatched reuse",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const batchId = `batch-${randomUUID()}`;
+    const [first, duplicate] = await Promise.all([
+      engine.enqueueJobs({ urls: [video(good)], output: "mp4", requestId: batchId, lang: "en" }),
+      engine.enqueueJobs({ urls: [video(good)], output: "mp4", requestId: batchId, lang: "en" }),
+    ]);
+    assert.deepEqual(
+      duplicate.map((item) => item.id),
+      first.map((item) => item.id),
+    );
+    const replayed = await engine.enqueueJobs({
+      urls: [video(good)],
+      output: "mp4",
+      requestId: batchId,
+      lang: "zh",
+    });
+    assert.equal(replayed[0].id, first[0].id);
+
+    await assert.rejects(
+      engine.enqueueJobs({ urls: [video(failure)], output: "mp4", requestId: batchId, lang: "en" }),
+      { status: 409 },
+    );
+    await waitFor(first[0], (item) => item.status === "done");
+
+    await assert.rejects(
+      engine.enqueueJobs({ urls: [video(good)], output: "mp4", requestId: "bad", lang: "en" }),
+      { status: 400 },
+    );
+
+    const blocker = await engine.startJob(input(hanging));
+    await waitFor(blocker, (item) => item.percent === 42);
+    const blockedReq = `blocked-${randomUUID()}`;
+    await assert.rejects(
+      engine.startJob({ url: video(good), quality: "best", requestId: blockedReq, lang: "en" }),
+      { status: 409 },
+    );
+    await engine.cancelJob(blocker.id);
+    await waitFor(blocker, (item) => item.status === "canceled");
+
+    const started = await engine.startJob({
+      url: video(good),
+      quality: "best",
+      requestId: blockedReq,
+      lang: "en",
+    });
+    const sameStart = await engine.startJob({
+      url: video(good),
+      quality: "best",
+      requestId: blockedReq,
+      lang: "en",
+    });
+    assert.equal(sameStart.id, started.id);
+    await waitFor(started, (item) => item.status === "done");
+    const afterDone = await engine.startJob({
+      url: video(good),
+      quality: "best",
+      requestId: blockedReq,
+      lang: "en",
+    });
+    assert.equal(afterDone.id, started.id);
+    assert.equal(afterDone.status, "done");
+  },
+);
+
+portable(
+  "single and batch job creation apply identical quality defaults and validation",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const single = await engine.startJob({ url: video(good), lang: "en" });
+    assert.equal(single.quality, "best");
+    await waitFor(single, (item) => item.status === "done");
+
+    const [batch] = await engine.enqueueJobs({ urls: [video(good)], lang: "en" });
+    assert.equal(batch.quality, "best");
+    await waitFor(batch, (item) => item.status === "done");
+
+    for (const invalid of ["4k", null, ""]) {
+      await assert.rejects(
+        engine.startJob({ url: video(good), quality: invalid, lang: "en" }),
+        { status: 400 },
+      );
+      await assert.rejects(
+        engine.enqueueJobs({ urls: [video(good)], quality: invalid, lang: "en" }),
+        { status: 400 },
+      );
+    }
+  },
+);

@@ -89,6 +89,9 @@ const fileCheckTtlMs = 30 * 1000;
 const manifestRetryDelays = [4000, 8000, 16_000, 32_000, 60_000];
 const queueLimit = 100;
 const keepCount = queueLimit;
+const requestCacheTtlMs = 5 * 60 * 1000;
+const requestCacheMax = 200;
+const REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const outputPrefix = "luopian-file:";
 const livePrefix = "luopian-live:";
 const exec = promisify(execFile);
@@ -106,6 +109,7 @@ type PendingPublish = {
 type SavedJob = {
   schema: 1;
   ownerPid: number;
+  ownerInstance?: string;
   locale: Locale;
   finishedAt: number | null;
   staged?: boolean;
@@ -140,13 +144,22 @@ type Job = SavedJob & {
   progress: ReturnType<typeof createProgressTracker>;
 };
 
+type RequestCacheEntry = {
+  fingerprint: string;
+  createdAt: number;
+  result?: JobView | JobView[];
+  pending?: Promise<JobView | JobView[]>;
+};
+
 type Store = {
+  instanceId: string;
   jobs: Map<string, Job>;
   pending: Promise<JobView> | null;
   active: Job | null;
   loading: Promise<void> | "loaded" | null;
   reloading?: { ids: Set<string>; done: Promise<void> };
   unreadable: Map<string, { retryAt: number; failures: number }>;
+  requestCache: Map<string, RequestCacheEntry>;
   pruning: Promise<void> | null;
   pruneTimer: NodeJS.Timeout | null;
   mutations: Promise<void>;
@@ -156,11 +169,13 @@ type Store = {
 };
 
 const store: Store = ((globalThis as typeof globalThis & { __luopianVideo?: Store }).__luopianVideo ??= {
+  instanceId: randomUUID(),
   jobs: new Map(),
   pending: null,
   active: null,
   loading: null,
   unreadable: new Map(),
+  requestCache: new Map(),
   pruning: null,
   pruneTimer: null,
   mutations: Promise.resolve(),
@@ -169,8 +184,10 @@ const store: Store = ((globalThis as typeof globalThis & { __luopianVideo?: Stor
   shuttingDown: false,
 });
 // Vite can retain an older queue in the same process while reloading this module.
+store.instanceId ??= randomUUID();
 store.mutations ??= Promise.resolve();
 store.unreadable ??= new Map();
+store.requestCache ??= new Map();
 store.pump ??= null;
 store.pruneTimer ??= null;
 store.nextQueueOrder ??=
@@ -256,11 +273,14 @@ async function inspectCheckpoint(job: Job): Promise<CheckpointState> {
   return staged === "unknown" || legacy === "unknown" ? "unknown" : "none";
 }
 
-// A recorded owner PID can be reused by an unrelated process after a crash. When
-// this is the only service instance, a job from any other PID is abandoned.
-function ownerIsAlive(pid: number) {
-  if (pid === process.pid) return true;
-  return !singleInstance && processIsAlive(pid);
+// A recorded owner PID can be reused by an unrelated process — or by this new
+// service itself — after a crash. Only a manifest carrying this process's own
+// instance ID belongs to an in-flight write from the current service; under the
+// desktop single-instance lock, no other live service exists.
+function ownedByLiveInstance(saved: SavedJob) {
+  if (saved.ownerInstance === store.instanceId && saved.ownerPid === process.pid) return true;
+  if (singleInstance || saved.ownerPid === process.pid) return false;
+  return processIsAlive(saved.ownerPid);
 }
 
 function createJob(saved: SavedJob, dir: string): Job {
@@ -324,6 +344,7 @@ async function persist(
   const data: SavedJob = {
     schema: 1,
     ownerPid: job.ownerPid,
+    ...(job.ownerInstance ? { ownerInstance: job.ownerInstance } : {}),
     locale: job.locale,
     finishedAt,
     ...(job.staged ? { staged: true } : {}),
@@ -414,6 +435,8 @@ async function readManifest(dir: string, id: string): Promise<ManifestRead> {
       saved?.schema !== 1 ||
       !Number.isSafeInteger(saved.ownerPid) ||
       saved.ownerPid <= 0 ||
+      (saved.ownerInstance !== undefined &&
+        (typeof saved.ownerInstance !== "string" || !JOB_ID.test(saved.ownerInstance))) ||
       !["zh", "en"].includes(saved.locale) ||
       view?.id !== id ||
       typeof view.url !== "string" ||
@@ -1006,16 +1029,18 @@ async function restoreJobs(ids: Iterable<string>) {
     if (typeof saved === "string") continue;
     const job = createJob(saved, dir);
     if (job.view.status === "queued") {
-      if (job.ownerPid !== process.pid && ownerIsAlive(job.ownerPid)) continue;
+      if (ownedByLiveInstance(saved)) continue;
       job.ownerPid = process.pid;
+      job.ownerInstance = store.instanceId;
       store.nextQueueOrder = Math.max(store.nextQueueOrder, job.queueOrder! + 1);
     } else if (job.ready) {
-      if (job.ownerPid !== process.pid && ownerIsAlive(job.ownerPid)) continue;
+      if (ownedByLiveInstance(saved)) continue;
       job.ownerPid = process.pid;
+      job.ownerInstance = store.instanceId;
       job.preserveFiles = true;
       await publishPendingUnlocked(job);
     } else if (job.finishedAt === null) {
-      if (ownerIsAlive(job.ownerPid)) continue;
+      if (ownedByLiveInstance(saved)) continue;
       await applyRecovery(job, await recoverCompletedOutput(job));
     }
     store.jobs.set(id, job);
@@ -1864,6 +1889,7 @@ function newJob(url: string, settings: Settings, locale: Locale, queueOrder?: nu
     {
       schema: 1,
       ownerPid: process.pid,
+      ownerInstance: store.instanceId,
       finishedAt: null,
       staged: true,
       queueOrder,
@@ -2047,7 +2073,11 @@ function downloadSettings(qualityValue: unknown, outputValue: unknown, locale: L
   const messages = downloadMessages(locale);
   const output = outputValue === undefined ? "mp4" : outputValue;
   if (!isOutput(output)) throw new DownloadError(messages.badOutput, 400);
-  const quality = outputUsesQuality(output) ? qualityValue : "best";
+  const quality = outputUsesQuality(output)
+    ? qualityValue === undefined
+      ? "best"
+      : qualityValue
+    : "best";
   if (!isQuality(quality)) throw new DownloadError(messages.badQuality, 400);
   return { output, quality };
 }
@@ -2106,30 +2136,109 @@ async function acceptQueued(
   return jobs.map((job) => job.view);
 }
 
+function parseRequestId(value: unknown, locale: Locale): string | null {
+  if (value === undefined) return null;
+  if (typeof value !== "string" || !REQUEST_ID.test(value)) {
+    throw new DownloadError(downloadMessages(locale).badRequestId, 400);
+  }
+  return value;
+}
+
+function pruneRequestCache(now = Date.now()) {
+  for (const [id, entry] of store.requestCache) {
+    if (!entry.pending && now - entry.createdAt > requestCacheTtlMs) {
+      store.requestCache.delete(id);
+    }
+  }
+  while (store.requestCache.size > requestCacheMax) {
+    let evicted = false;
+    for (const [id, entry] of store.requestCache) {
+      if (entry.pending) continue;
+      store.requestCache.delete(id);
+      evicted = true;
+      break;
+    }
+    if (!evicted) break;
+  }
+}
+
+function refreshCachedResult<Result extends JobView | JobView[]>(result: Result): Result {
+  const latest = (view: JobView) => store.jobs.get(view.id)?.view ?? view;
+  return (Array.isArray(result) ? result.map(latest) : latest(result)) as Result;
+}
+
+function withRequestId<Result extends JobView | JobView[]>(
+  requestId: string | null,
+  fingerprint: string,
+  locale: Locale,
+  run: () => Promise<Result>,
+): Promise<Result> {
+  if (!requestId) return run();
+  pruneRequestCache();
+  const existing = store.requestCache.get(requestId);
+  if (existing) {
+    if (existing.fingerprint !== fingerprint) {
+      return Promise.reject(new DownloadError(downloadMessages(locale).requestConflict, 409));
+    }
+    if (existing.pending) return existing.pending as Promise<Result>;
+    return Promise.resolve(refreshCachedResult(existing.result as Result));
+  }
+  const entry: RequestCacheEntry = { fingerprint, createdAt: Date.now() };
+  let task: Promise<Result>;
+  try {
+    task = run().then(
+      (result) => {
+        store.requestCache.set(requestId, {
+          fingerprint,
+          createdAt: Date.now(),
+          result,
+        });
+        pruneRequestCache();
+        return result;
+      },
+      (error) => {
+        if (store.requestCache.get(requestId) === entry) store.requestCache.delete(requestId);
+        throw error;
+      },
+    );
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  entry.pending = task;
+  store.requestCache.set(requestId, entry);
+  pruneRequestCache();
+  return task;
+}
+
 export async function enqueueJobs(input: {
   urls?: unknown;
   quality?: unknown;
   output?: unknown;
   accelerate?: unknown;
+  requestId?: unknown;
   lang?: unknown;
 }) {
   const locale = parseLocale(input.lang);
   const messages = downloadMessages(locale);
+  const requestId = parseRequestId(input.requestId, locale);
   if (!Array.isArray(input.urls) || !input.urls.length || input.urls.length > MAX_BATCH_URLS) {
     throw new DownloadError(messages.badBatch(MAX_BATCH_URLS), 400);
   }
   const normalized = input.urls.map((raw) => normalizeRequestUrl(raw, locale));
   const files = fileSettings(input.accelerate, locale);
   const videos = normalized.some((item) => !item.file)
-    ? downloadSettings(input.quality === undefined ? "best" : input.quality, input.output, locale)
+    ? downloadSettings(input.quality, input.output, locale)
     : files;
   const requests = normalized.map(({ url, file }) => ({ url, settings: file ? files : videos }));
-  requireOpen(locale);
-  return mutate(async () => {
-    await ready();
+  const fingerprint = JSON.stringify({ kind: "batch", requests });
+  return withRequestId(requestId, fingerprint, locale, () => {
     requireOpen(locale);
-    requireCapacity(normalized.length, locale);
-    return acceptQueued(requests, locale);
+    return mutate(async () => {
+      await ready();
+      requireOpen(locale);
+      requireCapacity(normalized.length, locale);
+      return acceptQueued(requests, locale);
+    });
   });
 }
 
@@ -2138,30 +2247,35 @@ export async function startJob(input: {
   quality?: unknown;
   output?: unknown;
   accelerate?: unknown;
+  requestId?: unknown;
   lang?: unknown;
 }) {
   const locale = parseLocale(input.lang);
   const messages = downloadMessages(locale);
+  const requestId = parseRequestId(input.requestId, locale);
   const { url, file } = normalizeRequestUrl(input.url, locale);
   const settings = file
     ? fileSettings(input.accelerate, locale)
     : downloadSettings(input.quality, input.output, locale);
-  requireOpen(locale);
-  if (store.pending || store.active) throw new DownloadError(messages.busy, 409);
-
-  store.pending = mutate(async () => {
-    await ready();
+  const fingerprint = JSON.stringify({ kind: "single", url, settings });
+  return withRequestId(requestId, fingerprint, locale, async () => {
     requireOpen(locale);
-    // A queued job may have started while this request waited for the lock.
-    if (store.active || queuedJobs().length) throw new DownloadError(messages.busy, 409);
-    return launch(url, settings, locale);
+    if (store.pending || store.active) throw new DownloadError(messages.busy, 409);
+
+    store.pending = mutate(async () => {
+      await ready();
+      requireOpen(locale);
+      // A queued job may have started while this request waited for the lock.
+      if (store.active || queuedJobs().length) throw new DownloadError(messages.busy, 409);
+      return launch(url, settings, locale);
+    });
+    try {
+      return await store.pending;
+    } finally {
+      store.pending = null;
+      kickQueue();
+    }
   });
-  try {
-    return await store.pending;
-  } finally {
-    store.pending = null;
-    kickQueue();
-  }
 }
 
 function hasExpired(job: Job, now = Date.now()) {
@@ -2265,6 +2379,17 @@ export async function retryJob(id: string, lang?: unknown) {
       if (isRecovering(activeRetry)) throw new DownloadError(downloadMessages(locale).recovering, 409);
       return activeRetry.view;
     }
+    const succeededRetries = [...store.jobs.values()].filter(
+      (job) =>
+        (job.view.retryOf ?? job.view.id) === retryOf &&
+        job.view.status === "done" &&
+        !hasExpired(job),
+    );
+    for (const candidate of succeededRetries) {
+      if ((await currentView(candidate)).status === "done") {
+        throw new DownloadError(downloadMessages(locale).alreadyRetried, 409);
+      }
+    }
     requireCapacity(1, locale);
     if (
       status === "error" &&
@@ -2291,6 +2416,7 @@ export async function retryJob(id: string, lang?: unknown) {
             {
               schema: 1,
               ownerPid: process.pid,
+              ownerInstance: store.instanceId,
               locale,
               finishedAt: null,
               ...(original.staged ? { staged: true } : {}),
