@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { postIdempotentJobs } from "../src/components/downloader/job-request.ts";
+import {
+  partitionReplayedJobs,
+  postIdempotentJobs,
+} from "../src/components/downloader/job-request.ts";
 
 function sampleJob(id = "00000000-0000-4000-8000-000000000001") {
   return {
@@ -174,4 +177,38 @@ test("postIdempotentJobs keeps requestId on 201 non-array, 5xx, 408, 429, and ne
     { message: "Queue full" },
   );
   assert.equal(slot.current, null);
+});
+
+test("partitionReplayedJobs separates expired replays so lists are not polluted and errors stay visible", () => {
+  const normal = sampleJob("00000000-0000-4000-8000-000000000010");
+  assert.deepEqual(partitionReplayedJobs([normal], "fallback error"), {
+    active: [normal],
+    expired: [],
+    expiredError: null,
+  });
+
+  const expiredWithMessage = {
+    ...sampleJob("00000000-0000-4000-8000-000000000011"),
+    status: "error",
+    expired: true,
+    error: "This job expired or could not be recovered.",
+  };
+  assert.deepEqual(partitionReplayedJobs([expiredWithMessage], "fallback error"), {
+    active: [],
+    expired: [expiredWithMessage],
+    expiredError: "This job expired or could not be recovered.",
+  });
+
+  const expiredMixed = {
+    ...sampleJob("00000000-0000-4000-8000-000000000012"),
+    url: "https://example.org/second.zip",
+    status: "error",
+    expired: true,
+    error: null,
+  };
+  assert.deepEqual(partitionReplayedJobs([normal, expiredMixed], "fallback error"), {
+    active: [normal],
+    expired: [expiredMixed],
+    expiredError: "fallback error",
+  });
 });

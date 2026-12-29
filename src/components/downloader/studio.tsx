@@ -19,7 +19,7 @@ import { cn } from "@/lib/cn";
 import type { EngineInfo, JobView } from "@/lib/downloader/types";
 import { copy } from "@/lib/i18n";
 import { DownloadRow } from "./download-row";
-import { postIdempotentJobs, type PendingRequest } from "./job-request";
+import { partitionReplayedJobs, postIdempotentJobs, type PendingRequest } from "./job-request";
 import { isActive, useDownloads } from "./use-downloads";
 import { useVideoPreview } from "./use-video-preview";
 import { VideoPreviewCard } from "./video-preview";
@@ -256,8 +256,16 @@ export function Studio() {
         },
         fallbackError: text.cantStart,
       });
-      refresh(created);
-      if (editRevision.current === submittedRevision) changeSource("");
+      const { active, expired, expiredError } = partitionReplayedJobs(created, text.cantStart);
+      refresh(active);
+      if (expiredError) {
+        if (editRevision.current === submittedRevision && active.length > 0) {
+          changeSource(expired.map((job) => job.url).join("\n"));
+        }
+        setError(expiredError);
+      } else if (editRevision.current === submittedRevision) {
+        changeSource("");
+      }
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
       refresh();
@@ -284,7 +292,9 @@ export function Studio() {
         },
         fallbackError: text.cantStart,
       });
-      refresh(created);
+      const { active, expiredError } = partitionReplayedJobs(created, text.cantStart);
+      refresh(active);
+      if (expiredError) setError(expiredError);
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
       refresh();
@@ -317,7 +327,9 @@ export function Studio() {
             },
         fallbackError: text.cantStart,
       });
-      refresh(created);
+      const { active, expiredError } = partitionReplayedJobs(created, text.cantStart);
+      refresh(active);
+      if (expiredError) setJobError({ id: job.id, message: expiredError });
     } catch (cause) {
       const message =
         cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart;

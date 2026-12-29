@@ -109,6 +109,8 @@ export function extractVideoUrls(raw) {
 }
 
 const FILE_EXT = /(?:\.[A-Za-z][A-Za-z0-9]{0,9}|\.7z)$/i;
+const TAIL_HAS_FILE_EXT =
+  /\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z)(?:$|[#)\]）.,!?;:，。！？、；：…])/i;
 
 /** @param {string} text */
 function hasUnmatchedCloser(text) {
@@ -126,8 +128,18 @@ function hasUnmatchedCloser(text) {
 
 /**
  * Strips unmistakable trailing Chinese share-message copy from a URL candidate
- * while prioritizing preservation of Chinese punctuation inside paths and query
- * parameters (e.g. `/2026，春，海报.zip`, `/a.zip?name=2026，最终版`, `/a.zip?name=报告！最终版`).
+ * while prioritizing preservation of Chinese punctuation inside filenames and
+ * query parameters.
+ *
+ * Ambiguity policy:
+ * - Path filenames and query values whose punctuation precedes a trailing file
+ *   extension (e.g. `/报告.pdf，修订版.pdf`, `/项目.v2，最终版.zip`,
+ *   `/a.zip?name=报告。最终版.pdf`) are preserved intact.
+ * - Bare unquoted query values preserve internal `，！？、；：` (for instance
+ *   `?name=2026，最终版` and structurally identical `?token=123，请查收`) to avoid
+ *   truncating legitimate query strings on HTTP 200; share copy after query
+ *   values is stripped via whitespace, closing wrappers `(url)，请查收`, or
+ *   sentence-ending `。`/`…` not followed by URL structure or a file extension.
  * @param {string} candidate
  */
 function trimCjkShareTail(candidate) {
@@ -146,32 +158,48 @@ function trimCjkShareTail(candidate) {
     // URL path or query structure continues after this punctuation.
     if (/[/?&=]/.test(tail)) continue;
     const inQuery = queryIndex !== -1 && index > queryIndex;
-    const beforeHasExt = !inQuery && FILE_EXT.test(before);
-    // Path filename continues through one or more punctuation marks to a file extension
-    // (e.g. `/2026，春，海报.zip`, `/2026，春，海报.zip。请查收`, `/照片：春游.jpg，发给你了`).
-    if (
-      !inQuery &&
-      !beforeHasExt &&
-      /^[^。]*\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z)(?:$|[，。！？、；：…])/i.test(tail)
-    ) {
+    const beforeHasExt = FILE_EXT.test(before);
+    const beforeHasPathExt = !inQuery && beforeHasExt;
+    const sentenceEnd = punct === "。" || punct === "…";
+    // Continue across internal punctuation when the remaining tail still leads
+    // to a filename extension (unless we already ended a filename at `。`/`…`).
+    if (!(beforeHasExt && sentenceEnd) && TAIL_HAS_FILE_EXT.test(tail)) {
       continue;
     }
-    if (beforeHasExt || punct === "。" || punct === "…") {
+    if (beforeHasPathExt || sentenceEnd) {
       return before;
     }
   }
   return candidate;
 }
 
+/**
+ * Strips trailing CJK share copy only from the final segment or query value of a
+ * video URL candidate so earlier query parameters (including `?title=你好，世界&p=2`
+ * or duplicate/invalid `p` values) stay intact for canonical validation.
+ * @param {string} candidate
+ */
+function trimVideoShareTail(candidate) {
+  const schemeEnd = candidate.indexOf("://");
+  if (schemeEnd === -1) return null;
+  const lastBoundary = Math.max(
+    candidate.lastIndexOf("/"),
+    candidate.lastIndexOf("?"),
+    candidate.lastIndexOf("&"),
+    candidate.lastIndexOf("="),
+    candidate.lastIndexOf("#"),
+  );
+  const start = Math.max(schemeEnd + 3, lastBoundary + 1);
+  const offset = candidate.slice(start).search(/[，。！？、；：…]/);
+  return offset >= 0 ? candidate.slice(0, start + offset) : null;
+}
+
 /** @param {string} candidate @param {boolean} includeFiles */
 function normalizeExtractedCandidate(candidate, includeFiles) {
   const direct = normalizeVideoUrl(candidate) ?? (includeFiles ? normalizeFileUrl(candidate) : null);
   if (direct) return direct;
-  // Video URLs never contain unencoded CJK punctuation in their canonical ID/part
-  // parameters, so retry video normalization before the first CJK punctuation mark
-  // (e.g. `https://youtu.be/abcDEF123_9，快看`, `https://www.bilibili.com/video/BV1bK411W797，快看`).
-  const firstCjk = candidate.search(/[，。！？、；：…]/);
-  if (firstCjk > 0) return normalizeVideoUrl(candidate.slice(0, firstCjk));
+  const trimmed = trimVideoShareTail(candidate);
+  if (trimmed) return normalizeVideoUrl(trimmed);
   return null;
 }
 

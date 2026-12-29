@@ -44,6 +44,19 @@ test("ignores unsupported URLs, ambiguous parts and oversized share text", () =>
   assert.deepEqual(extractVideoUrls(`${short}${" ".repeat(MAX_SHARE_TEXT)}`), []);
 });
 
+test("preserves Bilibili parts and invalid-part rejections across Chinese query punctuation", () => {
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2，快看`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好。世界&p=2。快看`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2&p=3`), []);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=0`), []);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=0，快看`), []);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2&p=3，快看`), []);
+  assert.deepEqual(
+    extractVideoUrls("https://www.youtube.com/watch?v=abcDEF123_9&v=xYz98765432，快看"),
+    [],
+  );
+});
+
 test("canonicalizes Bilibili video links and preserves the selected part", () => {
   assert.equal(
     normalizeVideoUrl(`http://m.bilibili.com/video/${bvid}/?spm_id_from=abc&p=2#t=5`),

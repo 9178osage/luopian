@@ -19,6 +19,8 @@ export type JobView = {
   resumable?: boolean;
   // Only exposed while restoring or publishing; never persisted in schema 1.
   recovering?: true;
+  // Only set on an idempotent replay whose original job has already expired or been pruned; never persisted in schema 1.
+  expired?: true;
   retryOf?: string;
   status: JobStatus;
   stage?: JobStage;

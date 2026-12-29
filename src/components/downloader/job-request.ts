@@ -25,6 +25,20 @@ function isTerminalClientError(status: number) {
   return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
+export function partitionReplayedJobs(jobs: JobView[], fallbackError: string) {
+  const active: JobView[] = [];
+  const expired: JobView[] = [];
+  for (const job of jobs) {
+    if (job.expired) expired.push(job);
+    else active.push(job);
+  }
+  return {
+    active,
+    expired,
+    expiredError: expired.length ? expired[0].error || fallbackError : null,
+  };
+}
+
 export async function postIdempotentJobs({
   slot,
   key,

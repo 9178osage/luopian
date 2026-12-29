@@ -4984,17 +4984,21 @@ console.log(JSON.stringify({
     assert.equal(result.listedCount, 100);
     assert.equal(result.replayedBatchEn.id, result.batchId);
     assert.equal(result.replayedBatchEn.status, "error");
+    assert.equal(result.replayedBatchEn.expired, true);
     assert.equal(result.replayedBatchEn.percent, null);
     assert.equal(result.replayedBatchEn.filename, null);
     assert.equal(result.replayedBatchEn.bytes, null);
     assert.match(result.replayedBatchEn.error, /expired or could not be recovered/i);
+    assert.equal(result.replayedBatchZh.expired, true);
     assert.match(result.replayedBatchZh.error, /任务已过期或无法恢复/);
     assert.equal(result.replayedSingleEn.id, result.singleId);
     assert.equal(result.replayedSingleEn.status, "error");
+    assert.equal(result.replayedSingleEn.expired, true);
     assert.equal(result.replayedSingleEn.percent, null);
     assert.equal(result.replayedSingleEn.filename, null);
     assert.equal(result.replayedSingleEn.bytes, null);
     assert.match(result.replayedSingleEn.error, /expired or could not be recovered/i);
+    assert.equal(result.replayedSingleZh.expired, true);
     assert.match(result.replayedSingleZh.error, /任务已过期或无法恢复/);
   },
 );

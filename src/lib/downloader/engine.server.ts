@@ -395,6 +395,7 @@ function validViewFields(view: JobView) {
   return (
     ["queued", "running", "canceling", "done", "error", "canceled"].includes(view.status) &&
     view.recovering === undefined &&
+    view.expired === undefined &&
     (view.stage === undefined || JOB_STAGES.includes(view.stage)) &&
     (view.track === undefined ||
       (typeof view.track === "object" &&
@@ -2162,6 +2163,7 @@ async function refreshCachedResult<Result extends JobView | JobView[]>(
     const expired: JobView = {
       ...view,
       status: "error",
+      expired: true,
       percent: null,
       speed: null,
       eta: null,

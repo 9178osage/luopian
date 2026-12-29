@@ -104,10 +104,17 @@ test("recognizes video and file URLs without treating known video playlists as f
   for (const rawUrl of [
     "https://example.org/旅行，夏天.zip",
     "https://example.org/照片：春游.jpg",
+    "https://example.org/报告.pdf，修订版.pdf",
+    "https://example.org/项目.v2，最终版.zip",
     "https://example.org/a.zip?name=报告，最终版&part=2",
     "https://example.org/a.zip?name=报告，最终版",
     "https://example.org/a.zip?name=2026，最终版",
     "https://example.org/a.zip?name=报告！最终版",
+    "https://example.org/a.zip?name=报告。最终版.pdf",
+    "https://example.org/a.zip?name=项目.v2，最终版",
+    // Bare commas in query strings match `?name=2026，最终版`, so they are preserved;
+    // share text after query params is stripped via brackets, spaces, or `。`/`…`.
+    "https://example.org/a.zip?token=123，请查收",
     "https://example.org/目录，一/文档：二.pdf",
     "https://example.org/报告！最终版.pdf",
     "https://example.org/2026，夏天.zip",
@@ -123,9 +130,15 @@ test("recognizes video and file URLs without treating known video playlists as f
   for (const [shareInput, expected] of [
     ["https://example.org/旅行，夏天.zip。请查收", "https://example.org/旅行，夏天.zip"],
     ["https://example.org/2026，春，海报.zip。请查收", "https://example.org/2026，春，海报.zip"],
+    ["https://example.org/报告.pdf，修订版.pdf。请查收", "https://example.org/报告.pdf，修订版.pdf"],
+    ["https://example.org/项目.v2，最终版.zip，发给你了", "https://example.org/项目.v2，最终版.zip"],
     ["https://example.org/照片：春游.jpg，发给你了", "https://example.org/照片：春游.jpg"],
     ["https://example.org/a.zip?name=报告，最终版。请查收", "https://example.org/a.zip?name=报告，最终版"],
+    ["https://example.org/a.zip?name=报告。最终版.pdf。请查收", "https://example.org/a.zip?name=报告。最终版.pdf"],
     ["https://example.org/a.zip?token=123。请查收", "https://example.org/a.zip?token=123"],
+    ["(https://example.org/a.zip?token=123)，请查收", "https://example.org/a.zip?token=123"],
+    ["(https://example.org/报告.pdf，修订版.pdf)，请查收", "https://example.org/报告.pdf，修订版.pdf"],
+    ["https://example.org/a.zip。请看readme.txt", "https://example.org/a.zip"],
     ["下载 https://example.org/旅行，夏天.zip。请查收", "https://example.org/旅行，夏天.zip"],
     ["https://www.bilibili.com/video/BV1bK411W797，快看", "https://www.bilibili.com/video/BV1bK411W797"],
     ["https://www.youtube.com/watch?v=abcDEF123_9，快看", "https://www.youtube.com/watch?v=abcDEF123_9"],
@@ -1424,10 +1437,24 @@ test(
       ["/a.zip?name=2026%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88", "query-2026-final-bytes"],
       ["/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%81%E6%9C%80%E7%BB%88%E7%89%88", "query-excl-final-bytes"],
       ["/2026%EF%BC%8C%E6%98%A5%EF%BC%8C%E6%B5%B7%E6%8A%A5.zip", "spring-poster-zip-bytes"],
+      [
+        "/%E6%8A%A5%E5%91%8A.pdf%EF%BC%8C%E4%BF%AE%E8%AE%A2%E7%89%88.pdf",
+        "revised-report-pdf-bytes",
+      ],
+      [
+        "/%E9%A1%B9%E7%9B%AE.v2%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88.zip",
+        "project-v2-final-zip-bytes",
+      ],
+      [
+        "/a.zip?name=%E6%8A%A5%E5%91%8A%E3%80%82%E6%9C%80%E7%BB%88%E7%89%88.pdf",
+        "query-period-final-pdf-bytes",
+      ],
       // Decoy 200 responses on truncated targets prove nothing gets trimmed prematurely.
       ["/2026", "DECOY-TRUNCATED-2026"],
       ["/a.zip?name=2026", "DECOY-TRUNCATED-NAME-2026"],
       ["/a.zip?name=%E6%8A%A5%E5%91%8A", "DECOY-TRUNCATED-REPORT"],
+      ["/%E6%8A%A5%E5%91%8A.pdf", "DECOY-TRUNCATED-REPORT-PDF"],
+      ["/%E9%A1%B9%E7%9B%AE.v2", "DECOY-TRUNCATED-PROJECT-V2"],
     ]);
     const server = await fixture(t, (req, res) => {
       requested.push(req.url);
@@ -1439,6 +1466,7 @@ test(
     const base = new URL(server.url).origin;
     const sub1 = path.join(server.directory, "q1");
     const sub2 = path.join(server.directory, "q2");
+    const sub3 = path.join(server.directory, "q3");
     await exec(process.execPath, [cli, "-o", server.directory, `${base}/旅行，夏天.zip`], { env });
     await exec(
       process.execPath,
@@ -1448,12 +1476,24 @@ test(
     await exec(process.execPath, [cli, "-o", sub1, `${base}/a.zip?name=2026，最终版`], { env });
     await exec(process.execPath, [cli, "-o", sub2, `${base}/a.zip?name=报告！最终版`], { env });
     await exec(process.execPath, [cli, "-o", server.directory, `${base}/2026，春，海报.zip`], { env });
+    await exec(process.execPath, [cli, "-o", server.directory, `${base}/报告.pdf，修订版.pdf`], {
+      env,
+    });
+    await exec(process.execPath, [cli, "-o", server.directory, `${base}/项目.v2，最终版.zip`], {
+      env,
+    });
+    await exec(process.execPath, [cli, "-o", sub3, `${base}/a.zip?name=报告。最终版.pdf`], {
+      env,
+    });
     assert.deepEqual(requested, [
       "/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip",
       "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2",
       "/a.zip?name=2026%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88",
       "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%81%E6%9C%80%E7%BB%88%E7%89%88",
       "/2026%EF%BC%8C%E6%98%A5%EF%BC%8C%E6%B5%B7%E6%8A%A5.zip",
+      "/%E6%8A%A5%E5%91%8A.pdf%EF%BC%8C%E4%BF%AE%E8%AE%A2%E7%89%88.pdf",
+      "/%E9%A1%B9%E7%9B%AE.v2%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88.zip",
+      "/a.zip?name=%E6%8A%A5%E5%91%8A%E3%80%82%E6%9C%80%E7%BB%88%E7%89%88.pdf",
     ]);
     assert.equal(
       await readFile(path.join(server.directory, "旅行，夏天.zip"), "utf8"),
@@ -1469,5 +1509,14 @@ test(
       await readFile(path.join(server.directory, "2026，春，海报.zip"), "utf8"),
       "spring-poster-zip-bytes",
     );
+    assert.equal(
+      await readFile(path.join(server.directory, "报告.pdf，修订版.pdf"), "utf8"),
+      "revised-report-pdf-bytes",
+    );
+    assert.equal(
+      await readFile(path.join(server.directory, "项目.v2，最终版.zip"), "utf8"),
+      "project-v2-final-zip-bytes",
+    );
+    assert.equal(await readFile(path.join(sub3, "a.zip"), "utf8"), "query-period-final-pdf-bytes");
   },
 );
