@@ -165,7 +165,7 @@ function stripMatchedOuterWrapper(link, prefix) {
       }
     }
   }
-  if (!outer.length) return link;
+  if (!outer.length) return { value: link, matched: false };
 
   const outerKinds = new Set(outer);
   const innerDepth = new Map(outer.map((pair) => [pair, 0]));
@@ -199,12 +199,12 @@ function stripMatchedOuterWrapper(link, prefix) {
       } else if (ch === close) {
         const current = innerDepth.get(pair) ?? 0;
         if (current > 0) innerDepth.set(pair, current - 1);
-        else return link.slice(0, index);
+        else return { value: link.slice(0, index), matched: true };
       }
     }
     index += 1;
   }
-  return link;
+  return { value: link, matched: false };
 }
 
 /**
@@ -307,7 +307,16 @@ export function extractDownloadUrls(raw, includeFiles = true) {
     for (const match of line.matchAll(/https?:\/\/[^\s<>"'{}《》〈〉【】「」『』]+/gi)) {
       const prefix = line.slice(0, match.index ?? 0);
       const unwrapped = stripMatchedOuterWrapper(match[0], prefix);
-      let candidate = trimCjkShareTail(unwrapped).replace(/[.,!?;:]+$/, "");
+      if (unwrapped.matched) {
+        const direct =
+          normalizeVideoUrl(unwrapped.value) ??
+          (includeFiles ? normalizeFileUrl(unwrapped.value) : null);
+        if (direct) {
+          urls.add(direct);
+          continue;
+        }
+      }
+      let candidate = trimCjkShareTail(unwrapped.value).replace(/[.,!?;:]+$/, "");
       for (const [open, close, , , encodedOpen, encodedClose] of WRAPPER_PAIRS) {
         const unmatched = unmatchedCloserCount(candidate, open, close, encodedOpen, encodedClose);
         for (let index = 0; index < unmatched && candidate.endsWith(close); index++) {

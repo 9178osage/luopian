@@ -60,6 +60,32 @@ export function partUrlsForPasteSelection(
   return Object.fromEntries(Object.entries(current).filter(([link]) => untouched.has(link)));
 }
 
+export function resolveTextareaPasteChange({
+  previousValue,
+  nextValue,
+  nativeEvent,
+  pasteSelection,
+}: {
+  previousValue: string;
+  nextValue: string;
+  nativeEvent: { inputType?: unknown; data?: unknown } | undefined;
+  pasteSelection: PasteSelection | null;
+}): { resetParts?: boolean; pasteSelection?: PasteSelection } | null {
+  const inputType = typeof nativeEvent?.inputType === "string" ? nativeEvent.inputType : undefined;
+  if (
+    pasteSelection &&
+    pasteSelection.previousValue === previousValue &&
+    (inputType === undefined || inputType === "insertFromPaste")
+  ) {
+    return { pasteSelection };
+  }
+  if (inputType === "insertFromPaste") {
+    const pastedData = typeof nativeEvent?.data === "string" ? nativeEvent.data : null;
+    return { resetParts: pastedData === null || pastedData === nextValue };
+  }
+  return null;
+}
+
 export function resolveQueueUrls(links: readonly string[], partUrls: SourcePartMap) {
   return [...new Set(links.map((link) => partUrls[link] ?? link))];
 }

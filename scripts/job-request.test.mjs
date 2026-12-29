@@ -9,6 +9,7 @@ import {
   partUrlsForPasteSelection,
   postIdempotentJobs,
   resolveQueueUrls,
+  resolveTextareaPasteChange,
 } from "../src/components/downloader/job-request.ts";
 
 function sampleJob(id = "00000000-0000-4000-8000-000000000001") {
@@ -330,5 +331,68 @@ test("partUrlsForPasteSelection resets stale part mappings on select-all or repl
       extractVideoUrls,
     ),
     { [part1]: part4 },
+  );
+});
+
+test("resolveTextareaPasteChange handles same-text pastes and ignores non-paste inputs", () => {
+  const part1 = "https://www.bilibili.com/video/BV1xx411c7mD?p=1";
+  const part2 = "https://www.bilibili.com/video/BV1xx411c7mD?p=2";
+  const part3 = "https://www.bilibili.com/video/BV1xx411c7mD?p=3";
+  const part4 = "https://www.bilibili.com/video/BV1xx411c7mD?p=4";
+  const sameText = `${part1}\n${part2}`;
+  const current = { [part1]: part4, [part2]: part3 };
+
+  // Same-text select-all paste with recorded selection resets all part mappings.
+  const fullPaste = resolveTextareaPasteChange({
+    previousValue: sameText,
+    nextValue: sameText,
+    nativeEvent: { inputType: "insertFromPaste", data: sameText },
+    pasteSelection: { previousValue: sameText, selectionStart: 0, selectionEnd: sameText.length },
+  });
+  assert.deepEqual(
+    fullPaste?.pasteSelection
+      ? partUrlsForPasteSelection(current, fullPaste.pasteSelection, extractVideoUrls)
+      : null,
+    {},
+  );
+
+  // Same-text synthetic insertFromPaste without prior selection resets all mappings.
+  assert.deepEqual(
+    resolveTextareaPasteChange({
+      previousValue: sameText,
+      nextValue: sameText,
+      nativeEvent: { inputType: "insertFromPaste", data: sameText },
+      pasteSelection: null,
+    }),
+    { resetParts: true },
+  );
+
+  // Partial same-text replacement on line 2 clears only line 2's mapping.
+  const line2Paste = resolveTextareaPasteChange({
+    previousValue: sameText,
+    nextValue: sameText,
+    nativeEvent: { inputType: "insertFromPaste", data: part2 },
+    pasteSelection: {
+      previousValue: sameText,
+      selectionStart: part1.length + 1,
+      selectionEnd: sameText.length,
+    },
+  });
+  assert.deepEqual(
+    line2Paste?.pasteSelection
+      ? partUrlsForPasteSelection(current, line2Paste.pasteSelection, extractVideoUrls)
+      : null,
+    { [part1]: part4 },
+  );
+
+  // Non-paste input ignores any stale paste selection.
+  assert.equal(
+    resolveTextareaPasteChange({
+      previousValue: sameText,
+      nextValue: `${sameText} `,
+      nativeEvent: { inputType: "insertText", data: " " },
+      pasteSelection: { previousValue: sameText, selectionStart: 0, selectionEnd: sameText.length },
+    }),
+    null,
   );
 });

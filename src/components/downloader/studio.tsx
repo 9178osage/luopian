@@ -26,6 +26,7 @@ import {
   partUrlsForPasteSelection,
   postIdempotentJobs,
   resolveQueueUrls,
+  resolveTextareaPasteChange,
   type PasteSelection,
   type PendingRequest,
 } from "./job-request";
@@ -124,6 +125,8 @@ export function Studio() {
   const mutation = useRef(false);
   const editRevision = useRef(0);
   const pendingPaste = useRef<PasteSelection | null>(null);
+  const handledPasteEvent = useRef<Event | null>(null);
+  const onNativeInputRef = useRef<(event: Event) => void>(() => undefined);
   const submitRequest = useRef<PendingRequest | null>(null);
   const coverRequest = useRef<PendingRequest | null>(null);
   const redownloadRequest = useRef<PendingRequest | null>(null);
@@ -209,14 +212,41 @@ export function Studio() {
   }
 
   useEffect(() => {
+    onNativeInputRef.current = (event: Event) => {
+      const textarea = input.current;
+      if (!textarea || textarea.value !== source) return;
+      const options = resolveTextareaPasteChange({
+        previousValue: source,
+        nextValue: textarea.value,
+        nativeEvent: event as Partial<InputEvent>,
+        pasteSelection: pendingPaste.current,
+      });
+      if (!options) return;
+      pendingPaste.current = null;
+      handledPasteEvent.current = event;
+      setTimeout(() => {
+        if (handledPasteEvent.current === event) handledPasteEvent.current = null;
+      }, 0);
+      changeSource(textarea.value, options);
+    };
+  });
+
+  useEffect(() => {
     const element = input.current;
     if (!element) return;
     const textarea = element;
     function onBeforeInput(event: InputEvent) {
       if (event.inputType === "insertFromPaste") recordPasteSelection(textarea);
     }
+    function onNativeInput(event: Event) {
+      onNativeInputRef.current(event);
+    }
     textarea.addEventListener("beforeinput", onBeforeInput);
-    return () => textarea.removeEventListener("beforeinput", onBeforeInput);
+    textarea.addEventListener("input", onNativeInput);
+    return () => {
+      textarea.removeEventListener("beforeinput", onBeforeInput);
+      textarea.removeEventListener("input", onNativeInput);
+    };
   }, []);
 
   function changeSource(
@@ -462,26 +492,19 @@ export function Studio() {
               value={source}
               onPaste={(event) => recordPasteSelection(event.currentTarget)}
               onChange={(event) => {
-                const native = event.nativeEvent as Partial<InputEvent> | undefined;
-                const inputType =
-                  typeof native?.inputType === "string" ? native.inputType : undefined;
+                if (handledPasteEvent.current === event.nativeEvent) {
+                  handledPasteEvent.current = null;
+                  return;
+                }
                 const pasteSelection = pendingPaste.current;
                 pendingPaste.current = null;
-                if (
-                  pasteSelection &&
-                  pasteSelection.previousValue === source &&
-                  (inputType === undefined || inputType === "insertFromPaste")
-                ) {
-                  changeSource(event.target.value, { pasteSelection });
-                  return;
-                }
-                if (inputType === "insertFromPaste") {
-                  const pastedData = typeof native?.data === "string" ? native.data : null;
-                  const replacedAll = pastedData === null || pastedData === event.target.value;
-                  changeSource(event.target.value, { resetParts: replacedAll });
-                  return;
-                }
-                changeSource(event.target.value);
+                const pasteOptions = resolveTextareaPasteChange({
+                  previousValue: source,
+                  nextValue: event.target.value,
+                  nativeEvent: event.nativeEvent as Partial<InputEvent>,
+                  pasteSelection,
+                });
+                changeSource(event.target.value, pasteOptions ?? undefined);
               }}
               autoCapitalize="none"
               autoComplete="off"

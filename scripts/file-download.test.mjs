@@ -110,6 +110,7 @@ test("recognizes video and file URLs without treating known video playlists as f
     "https://example.org/a.zip?name=报告，最终版",
     "https://example.org/a.zip?name=2026，最终版",
     "https://example.org/a.zip?name=报告！最终版",
+    "https://example.org/download?name=hello!",
     "https://example.org/a.zip?name=报告。最终版.pdf",
     "https://example.org/a.zip?name=项目.v2，最终版",
     "https://example.org/a.zip?name=%28A)，练习&part=2",
@@ -143,6 +144,11 @@ test("recognizes video and file URLs without treating known video playlists as f
     ["(https://example.org/a.zip?token=123)，请查收", "https://example.org/a.zip?token=123"],
     ["(https://example.org/a.zip?token=123)，请查收#热门/话题", "https://example.org/a.zip?token=123"],
     ["(https://example.org/a.zip?name=%28A)，练习&part=2)，请查收", "https://example.org/a.zip?name=%28A)，练习&part=2"],
+    ["(https://example.org/download?name=hello!)", "https://example.org/download?name=hello!"],
+    ["下载（https://example.org/file.zip?name=你好！）", "https://example.org/file.zip?name=你好！"],
+    ["(https://example.org/a.zip?token=ab.c.)", "https://example.org/a.zip?token=ab.c."],
+    ["((https://example.org/download?name=hello!))", "https://example.org/download?name=hello!"],
+    ["（见 https://example.org/a.zip。请查收", "https://example.org/a.zip"],
     ["下载（https://example.org/a.zip），有效期到12/31", "https://example.org/a.zip"],
     ["(https://example.org/b.zip?token=123)，提取码=TEST1234", "https://example.org/b.zip?token=123"],
     ["下载（https://example.org/d.zip），支持Windows/macOS", "https://example.org/d.zip"],
@@ -1469,6 +1475,9 @@ test(
       ["/a.zip", "clean-a-zip-bytes"],
       ["/b.zip?token=123", "clean-b-zip-bytes"],
       ["/d.zip", "clean-d-zip-bytes"],
+      ["/download?name=hello!", "clean-hello-excl-bytes"],
+      ["/file.zip?name=%E4%BD%A0%E5%A5%BD%EF%BC%81", "clean-cjk-excl-bytes"],
+      ["/a.zip?token=ab.c.", "clean-trailing-dot-bytes"],
       // Decoy 200 responses on truncated targets prove nothing gets trimmed prematurely.
       ["/2026", "DECOY-TRUNCATED-2026"],
       ["/a.zip?name=2026", "DECOY-TRUNCATED-NAME-2026"],
@@ -1477,6 +1486,9 @@ test(
       ["/%E9%A1%B9%E7%9B%AE.v2", "DECOY-TRUNCATED-PROJECT-V2"],
       ["/a.zip?name=%28A)", "DECOY-TRUNCATED-ENCODED-PAREN"],
       ["/a.zip?name=(A)", "DECOY-TRUNCATED-LITERAL-PAREN"],
+      ["/download?name=hello", "DECOY-TRUNCATED-HELLO"],
+      ["/file.zip?name=%E4%BD%A0%E5%A5%BD", "DECOY-TRUNCATED-CJK-EXCL"],
+      ["/a.zip?token=ab.c", "DECOY-TRUNCATED-DOT"],
     ]);
     const server = await fixture(t, (req, res) => {
       requested.push(req.url);
@@ -1493,6 +1505,9 @@ test(
     const sub5 = path.join(server.directory, "q5");
     const sub6 = path.join(server.directory, "q6");
     const sub7 = path.join(server.directory, "q7");
+    const sub8 = path.join(server.directory, "q8");
+    const sub9 = path.join(server.directory, "q9");
+    const sub10 = path.join(server.directory, "q10");
     await exec(process.execPath, [cli, "-o", server.directory, `${base}/旅行，夏天.zip`], { env });
     await exec(
       process.execPath,
@@ -1525,6 +1540,11 @@ test(
       [cli, "-o", sub7, `下载（${base}/d.zip），支持Windows/macOS`],
       { env },
     );
+    await exec(process.execPath, [cli, "-o", sub8, `(${base}/download?name=hello!)`], { env });
+    await exec(process.execPath, [cli, "-o", sub9, `下载（${base}/file.zip?name=你好！）`], {
+      env,
+    });
+    await exec(process.execPath, [cli, "-o", sub10, `(${base}/a.zip?token=ab.c.)`], { env });
     assert.deepEqual(requested, [
       "/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip",
       "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2",
@@ -1538,6 +1558,9 @@ test(
       "/a.zip",
       "/b.zip?token=123",
       "/d.zip",
+      "/download?name=hello!",
+      "/file.zip?name=%E4%BD%A0%E5%A5%BD%EF%BC%81",
+      "/a.zip?token=ab.c.",
     ]);
     assert.equal(
       await readFile(path.join(server.directory, "旅行，夏天.zip"), "utf8"),
@@ -1566,5 +1589,8 @@ test(
     assert.equal(await readFile(path.join(sub5, "a.zip"), "utf8"), "clean-a-zip-bytes");
     assert.equal(await readFile(path.join(sub6, "b.zip"), "utf8"), "clean-b-zip-bytes");
     assert.equal(await readFile(path.join(sub7, "d.zip"), "utf8"), "clean-d-zip-bytes");
+    assert.equal(await readFile(path.join(sub8, "download"), "utf8"), "clean-hello-excl-bytes");
+    assert.equal(await readFile(path.join(sub9, "file.zip"), "utf8"), "clean-cjk-excl-bytes");
+    assert.equal(await readFile(path.join(sub10, "a.zip"), "utf8"), "clean-trailing-dot-bytes");
   },
 );

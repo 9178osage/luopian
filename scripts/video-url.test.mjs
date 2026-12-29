@@ -56,6 +56,8 @@ test("preserves Bilibili parts and invalid-part rejections across Chinese query 
     extractVideoUrls(`(${direct}?title=%28A)，练习&p=2)，提取码=TEST1234`),
     [`${direct}?p=2`],
   );
+  assert.deepEqual(extractVideoUrls(`(${direct}?p=2，快看)`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls(`(${direct}?p=2!)`), [`${direct}?p=2`]);
   assert.deepEqual(
     extractVideoUrls("(https://www.youtube.com/watch?v=abcDEF123_9)，提取码=TEST1234"),
     ["https://www.youtube.com/watch?v=abcDEF123_9"],
