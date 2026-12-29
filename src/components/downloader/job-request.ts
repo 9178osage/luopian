@@ -39,6 +39,50 @@ export function partitionReplayedJobs(jobs: JobView[], fallbackError: string) {
   };
 }
 
+export type SourcePartMap = Record<string, string>;
+
+export function resolveQueueUrls(links: readonly string[], partUrls: SourcePartMap) {
+  return [...new Set(links.map((link) => partUrls[link] ?? link))];
+}
+
+export function nextPartUrlsAfterSourceChange(
+  current: SourcePartMap,
+  nextVideoLinks: readonly string[],
+  resetParts = false,
+): SourcePartMap {
+  if (resetParts) return {};
+  return Object.fromEntries(
+    nextVideoLinks.flatMap((link) => (current[link] ? [[link, current[link]]] : [])),
+  );
+}
+
+export function applySubmitReplay({
+  created,
+  fallbackError,
+  unchangedSinceSubmit,
+}: {
+  created: JobView[];
+  fallbackError: string;
+  unchangedSinceSubmit: boolean;
+}) {
+  const { active, expired, expiredError } = partitionReplayedJobs(created, fallbackError);
+  if (expiredError) {
+    return {
+      active,
+      expiredError,
+      sourceUpdate:
+        unchangedSinceSubmit && active.length > 0
+          ? { value: expired.map((job) => job.url).join("\n"), resetParts: true }
+          : null,
+    };
+  }
+  return {
+    active,
+    expiredError: null,
+    sourceUpdate: unchangedSinceSubmit ? { value: "", resetParts: true } : null,
+  };
+}
+
 export async function postIdempotentJobs({
   slot,
   key,

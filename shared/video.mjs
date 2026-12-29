@@ -111,19 +111,34 @@ export function extractVideoUrls(raw) {
 const FILE_EXT = /(?:\.[A-Za-z][A-Za-z0-9]{0,9}|\.7z)$/i;
 const TAIL_HAS_FILE_EXT =
   /\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z)(?:$|[#)\]）.,!?;:，。！？、；：…])/i;
+const WRAPPER_PAIRS = /** @type {const} */ ([
+  ["(", ")", /%28/gi, /%29/gi],
+  ["（", "）", /%ef%bc%88/gi, /%ef%bc%89/gi],
+  ["[", "]", /%5b/gi, /%5d/gi],
+]);
+
+/**
+ * Counts trailing closing wrapper characters that lack a matching opener
+ * (including percent-encoded openers/closers such as `%28A)`).
+ * @param {string} text
+ * @param {string} open
+ * @param {string} close
+ * @param {RegExp} encodedOpen
+ * @param {RegExp} encodedClose
+ */
+function unmatchedCloserCount(text, open, close, encodedOpen, encodedClose) {
+  const opens = text.split(open).length - 1 + (text.match(encodedOpen)?.length ?? 0);
+  const closes = text.split(close).length - 1 + (text.match(encodedClose)?.length ?? 0);
+  return Math.max(0, closes - opens);
+}
 
 /** @param {string} text */
 function hasUnmatchedCloser(text) {
-  for (const [open, close] of [
-    ["(", ")"],
-    ["（", "）"],
-    ["[", "]"],
-  ]) {
-    if (text.endsWith(close) && text.split(close).length > text.split(open).length) {
-      return true;
-    }
-  }
-  return false;
+  return WRAPPER_PAIRS.some(
+    ([open, close, encodedOpen, encodedClose]) =>
+      text.endsWith(close) &&
+      unmatchedCloserCount(text, open, close, encodedOpen, encodedClose) > 0,
+  );
 }
 
 /**
@@ -146,6 +161,7 @@ function trimCjkShareTail(candidate) {
   const schemeEnd = candidate.indexOf("://");
   if (schemeEnd === -1) return candidate;
   const queryIndex = candidate.indexOf("?", schemeEnd + 3);
+  const hashIndex = candidate.indexOf("#", schemeEnd + 3);
   const punctPattern = /[，。！？、；：…]/g;
   punctPattern.lastIndex = schemeEnd + 3;
   for (let match = punctPattern.exec(candidate); match; match = punctPattern.exec(candidate)) {
@@ -154,9 +170,12 @@ function trimCjkShareTail(candidate) {
     const punct = match[0];
     const tail = candidate.slice(index + 1);
     if (!tail) return before;
+    // URL path or query structure continues after this punctuation, so protect
+    // it before checking whether the preceding text ends with a closer.
+    const structureTail =
+      hashIndex === -1 || index >= hashIndex ? tail : candidate.slice(index + 1, hashIndex);
+    if (/[/?&=]/.test(structureTail)) continue;
     if (hasUnmatchedCloser(before)) return before;
-    // URL path or query structure continues after this punctuation.
-    if (/[/?&=]/.test(tail)) continue;
     const inQuery = queryIndex !== -1 && index > queryIndex;
     const beforeHasExt = FILE_EXT.test(before);
     const beforeHasPathExt = !inQuery && beforeHasExt;
@@ -175,23 +194,25 @@ function trimCjkShareTail(candidate) {
 
 /**
  * Strips trailing CJK share copy only from the final segment or query value of a
- * video URL candidate so earlier query parameters (including `?title=你好，世界&p=2`
- * or duplicate/invalid `p` values) stay intact for canonical validation.
+ * video URL candidate after dropping any `#fragment` (e.g. `#热门`), so earlier
+ * query parameters (including `?title=你好，世界&p=2` or duplicate/invalid `p`
+ * values) stay intact for canonical validation.
  * @param {string} candidate
  */
 function trimVideoShareTail(candidate) {
   const schemeEnd = candidate.indexOf("://");
   if (schemeEnd === -1) return null;
+  const hashIndex = candidate.indexOf("#", schemeEnd + 3);
+  const withoutHash = hashIndex === -1 ? candidate : candidate.slice(0, hashIndex);
   const lastBoundary = Math.max(
-    candidate.lastIndexOf("/"),
-    candidate.lastIndexOf("?"),
-    candidate.lastIndexOf("&"),
-    candidate.lastIndexOf("="),
-    candidate.lastIndexOf("#"),
+    withoutHash.lastIndexOf("/"),
+    withoutHash.lastIndexOf("?"),
+    withoutHash.lastIndexOf("&"),
+    withoutHash.lastIndexOf("="),
   );
   const start = Math.max(schemeEnd + 3, lastBoundary + 1);
-  const offset = candidate.slice(start).search(/[，。！？、；：…]/);
-  return offset >= 0 ? candidate.slice(0, start + offset) : null;
+  const offset = withoutHash.slice(start).search(/[，。！？、；：…]/);
+  return offset >= 0 ? withoutHash.slice(0, start + offset) : null;
 }
 
 /** @param {string} candidate @param {boolean} includeFiles */
@@ -220,12 +241,8 @@ export function extractDownloadUrls(raw, includeFiles = true) {
     const links = line.match(/https?:\/\/[^\s<>"'{}《》〈〉【】「」『』]+/gi) ?? [];
     for (const link of links) {
       let candidate = trimCjkShareTail(link).replace(/[.,!?;:]+$/, "");
-      for (const [open, close] of [
-        ["(", ")"],
-        ["（", "）"],
-        ["[", "]"],
-      ]) {
-        const unmatched = candidate.split(close).length - candidate.split(open).length;
+      for (const [open, close, encodedOpen, encodedClose] of WRAPPER_PAIRS) {
+        const unmatched = unmatchedCloserCount(candidate, open, close, encodedOpen, encodedClose);
         for (let index = 0; index < unmatched && candidate.endsWith(close); index++) {
           candidate = candidate.slice(0, -1);
         }

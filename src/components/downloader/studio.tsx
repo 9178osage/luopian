@@ -19,7 +19,14 @@ import { cn } from "@/lib/cn";
 import type { EngineInfo, JobView } from "@/lib/downloader/types";
 import { copy } from "@/lib/i18n";
 import { DownloadRow } from "./download-row";
-import { partitionReplayedJobs, postIdempotentJobs, type PendingRequest } from "./job-request";
+import {
+  applySubmitReplay,
+  nextPartUrlsAfterSourceChange,
+  partitionReplayedJobs,
+  postIdempotentJobs,
+  resolveQueueUrls,
+  type PendingRequest,
+} from "./job-request";
 import { isActive, useDownloads } from "./use-downloads";
 import { useVideoPreview } from "./use-video-preview";
 import { VideoPreviewCard } from "./video-preview";
@@ -135,7 +142,7 @@ export function Studio() {
     : links.length > MAX_BATCH_URLS
       ? text.tooManyLinks(MAX_BATCH_URLS)
       : null;
-  const queueUrls = [...new Set(links.map((link) => partUrls[link] ?? link))];
+  const queueUrls = resolveQueueUrls(links, partUrls);
   const videoLinks = links.filter((link) => normalizeVideoUrl(link) !== null);
   const hasFiles = videoLinks.length !== links.length;
   const needsVideo = !hasFiles || videoLinks.length > 0;
@@ -184,16 +191,13 @@ export function Studio() {
     return () => controller.abort();
   }, [engineRevision]);
 
-  function changeSource(value: string) {
+  function changeSource(value: string, { resetParts = false } = {}) {
     editRevision.current += 1;
     setSource(value);
     setPreviewTarget("");
-    setPartUrls((current) => {
-      const nextLinks = extractVideoUrls(value);
-      return Object.fromEntries(
-        nextLinks.flatMap((link) => (current[link] ? [[link, current[link]]] : [])),
-      );
-    });
+    setPartUrls((current) =>
+      nextPartUrlsAfterSourceChange(current, extractVideoUrls(value), resetParts),
+    );
     preview.reset();
     setError(null);
   }
@@ -215,7 +219,7 @@ export function Studio() {
       const value = (await navigator.clipboard.readText()).trim();
       if (editRevision.current !== previousRevision) return;
       if (!value) throw new Error();
-      changeSource(value);
+      changeSource(value, { resetParts: true });
     } catch {
       if (editRevision.current === previousRevision) setError(text.pasteFailed);
     }
@@ -256,16 +260,14 @@ export function Studio() {
         },
         fallbackError: text.cantStart,
       });
-      const { active, expired, expiredError } = partitionReplayedJobs(created, text.cantStart);
+      const { active, expiredError, sourceUpdate } = applySubmitReplay({
+        created,
+        fallbackError: text.cantStart,
+        unchangedSinceSubmit: editRevision.current === submittedRevision,
+      });
       refresh(active);
-      if (expiredError) {
-        if (editRevision.current === submittedRevision && active.length > 0) {
-          changeSource(expired.map((job) => job.url).join("\n"));
-        }
-        setError(expiredError);
-      } else if (editRevision.current === submittedRevision) {
-        changeSource("");
-      }
+      if (sourceUpdate) changeSource(sourceUpdate.value, { resetParts: sourceUpdate.resetParts });
+      if (expiredError) setError(expiredError);
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
       refresh();
@@ -641,7 +643,7 @@ export function Studio() {
                 onRetry={() => void updateJob(job.id, "retry")}
                 onRedownload={() => void redownloadJob(job)}
                 onRefill={() => {
-                  changeSource(job.url);
+                  changeSource(job.url, { resetParts: true });
                   if (job.file) setAccelerate(job.file === "aria2");
                   else {
                     const nextOutput = job.output ?? "mp4";

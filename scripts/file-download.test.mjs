@@ -112,6 +112,10 @@ test("recognizes video and file URLs without treating known video playlists as f
     "https://example.org/a.zip?name=报告！最终版",
     "https://example.org/a.zip?name=报告。最终版.pdf",
     "https://example.org/a.zip?name=项目.v2，最终版",
+    "https://example.org/a.zip?name=%28A)，练习&part=2",
+    "https://example.org/a.zip?name=(A)，练习&part=2",
+    "https://example.org/a.zip?name=%28A%29，练习&part=2",
+    "https://example.org/a.zip?name=1)，练习&part=2",
     // Bare commas in query strings match `?name=2026，最终版`, so they are preserved;
     // share text after query params is stripped via brackets, spaces, or `。`/`…`.
     "https://example.org/a.zip?token=123，请查收",
@@ -137,6 +141,8 @@ test("recognizes video and file URLs without treating known video playlists as f
     ["https://example.org/a.zip?name=报告。最终版.pdf。请查收", "https://example.org/a.zip?name=报告。最终版.pdf"],
     ["https://example.org/a.zip?token=123。请查收", "https://example.org/a.zip?token=123"],
     ["(https://example.org/a.zip?token=123)，请查收", "https://example.org/a.zip?token=123"],
+    ["(https://example.org/a.zip?token=123)，请查收#热门/话题", "https://example.org/a.zip?token=123"],
+    ["(https://example.org/a.zip?name=%28A)，练习&part=2)，请查收", "https://example.org/a.zip?name=%28A)，练习&part=2"],
     ["(https://example.org/报告.pdf，修订版.pdf)，请查收", "https://example.org/报告.pdf，修订版.pdf"],
     ["https://example.org/a.zip。请看readme.txt", "https://example.org/a.zip"],
     ["下载 https://example.org/旅行，夏天.zip。请查收", "https://example.org/旅行，夏天.zip"],
@@ -1449,12 +1455,18 @@ test(
         "/a.zip?name=%E6%8A%A5%E5%91%8A%E3%80%82%E6%9C%80%E7%BB%88%E7%89%88.pdf",
         "query-period-final-pdf-bytes",
       ],
+      [
+        "/a.zip?name=%28A)%EF%BC%8C%E7%BB%83%E4%B9%A0&part=2",
+        "query-encoded-paren-bytes",
+      ],
       // Decoy 200 responses on truncated targets prove nothing gets trimmed prematurely.
       ["/2026", "DECOY-TRUNCATED-2026"],
       ["/a.zip?name=2026", "DECOY-TRUNCATED-NAME-2026"],
       ["/a.zip?name=%E6%8A%A5%E5%91%8A", "DECOY-TRUNCATED-REPORT"],
       ["/%E6%8A%A5%E5%91%8A.pdf", "DECOY-TRUNCATED-REPORT-PDF"],
       ["/%E9%A1%B9%E7%9B%AE.v2", "DECOY-TRUNCATED-PROJECT-V2"],
+      ["/a.zip?name=%28A)", "DECOY-TRUNCATED-ENCODED-PAREN"],
+      ["/a.zip?name=(A)", "DECOY-TRUNCATED-LITERAL-PAREN"],
     ]);
     const server = await fixture(t, (req, res) => {
       requested.push(req.url);
@@ -1467,6 +1479,7 @@ test(
     const sub1 = path.join(server.directory, "q1");
     const sub2 = path.join(server.directory, "q2");
     const sub3 = path.join(server.directory, "q3");
+    const sub4 = path.join(server.directory, "q4");
     await exec(process.execPath, [cli, "-o", server.directory, `${base}/旅行，夏天.zip`], { env });
     await exec(
       process.execPath,
@@ -1485,6 +1498,9 @@ test(
     await exec(process.execPath, [cli, "-o", sub3, `${base}/a.zip?name=报告。最终版.pdf`], {
       env,
     });
+    await exec(process.execPath, [cli, "-o", sub4, `${base}/a.zip?name=%28A)，练习&part=2`], {
+      env,
+    });
     assert.deepEqual(requested, [
       "/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip",
       "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2",
@@ -1494,6 +1510,7 @@ test(
       "/%E6%8A%A5%E5%91%8A.pdf%EF%BC%8C%E4%BF%AE%E8%AE%A2%E7%89%88.pdf",
       "/%E9%A1%B9%E7%9B%AE.v2%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88.zip",
       "/a.zip?name=%E6%8A%A5%E5%91%8A%E3%80%82%E6%9C%80%E7%BB%88%E7%89%88.pdf",
+      "/a.zip?name=%28A)%EF%BC%8C%E7%BB%83%E4%B9%A0&part=2",
     ]);
     assert.equal(
       await readFile(path.join(server.directory, "旅行，夏天.zip"), "utf8"),
@@ -1518,5 +1535,6 @@ test(
       "project-v2-final-zip-bytes",
     );
     assert.equal(await readFile(path.join(sub3, "a.zip"), "utf8"), "query-period-final-pdf-bytes");
+    assert.equal(await readFile(path.join(sub4, "a.zip"), "utf8"), "query-encoded-paren-bytes");
   },
 );

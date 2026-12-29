@@ -47,10 +47,24 @@ test("ignores unsupported URLs, ambiguous parts and oversized share text", () =>
 test("preserves Bilibili parts and invalid-part rejections across Chinese query punctuation", () => {
   assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2，快看`), [`${direct}?p=2`]);
   assert.deepEqual(extractVideoUrls(`${direct}?title=你好。世界&p=2。快看`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=%28A)，练习&p=2`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=1)，练习&p=2`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls(`${direct}?p=2，快看#热门`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2，快看#热门`), [`${direct}?p=2`]);
+  assert.deepEqual(extractVideoUrls("https://www.youtube.com/watch?v=abcDEF123_9，快看#热搜"), [
+    "https://www.youtube.com/watch?v=abcDEF123_9",
+  ]);
+  assert.deepEqual(extractVideoUrls("https://youtu.be/abcDEF123_9，快看#热搜"), [
+    "https://www.youtube.com/watch?v=abcDEF123_9",
+  ]);
   assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2&p=3`), []);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=%28A)，练习&p=2&p=3`), []);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=1)，练习&p=2&p=3`), []);
   assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=0`), []);
   assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=0，快看`), []);
   assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2&p=3，快看`), []);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=2&p=3#热门`), []);
+  assert.deepEqual(extractVideoUrls(`${direct}?title=你好，世界&p=0，快看#热门`), []);
   assert.deepEqual(
     extractVideoUrls("https://www.youtube.com/watch?v=abcDEF123_9&v=xYz98765432，快看"),
     [],

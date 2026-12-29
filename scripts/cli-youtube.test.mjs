@@ -252,16 +252,24 @@ test("CLI downloads the selected Bilibili part with the requested quality", (t) 
 test("CLI preserves Bilibili part after Chinese title punctuation and rejects invalid parts", (t) => {
   const { argsFile, env, outDir } = fixture(t);
   const video = "https://www.bilibili.com/video/BV1bK411W797?p=2";
-  const result = runCli(
-    ["-o", outDir, "https://www.bilibili.com/video/BV1bK411W797?title=你好，世界&p=2，快看"],
-    { env },
-  );
-  assert.equal(result.status, 0, result.stderr);
-  const args = JSON.parse(readFileSync(argsFile, "utf8"));
-  assert.deepEqual(args.slice(-2), ["--", video]);
+  for (const inputUrl of [
+    "https://www.bilibili.com/video/BV1bK411W797?title=你好，世界&p=2，快看",
+    "https://www.bilibili.com/video/BV1bK411W797?title=%28A)，练习&p=2",
+    "https://www.bilibili.com/video/BV1bK411W797?p=2，快看#热门",
+  ]) {
+    const result = runCli(["-o", outDir, inputUrl], { env });
+    assert.equal(result.status, 0, result.stderr);
+    const args = JSON.parse(readFileSync(argsFile, "utf8"));
+    assert.deepEqual(args.slice(-2), ["--", video], inputUrl);
+  }
+
+  const youtubeHash = runCli(["-o", outDir, `${url}，快看#热搜`], { env });
+  assert.equal(youtubeHash.status, 0, youtubeHash.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(argsFile, "utf8")).slice(-2), ["--", url]);
 
   for (const invalid of [
     "https://www.bilibili.com/video/BV1bK411W797?title=你好，世界&p=2&p=3",
+    "https://www.bilibili.com/video/BV1bK411W797?title=%28A)，练习&p=2&p=3",
     "https://www.bilibili.com/video/BV1bK411W797?title=你好，世界&p=0",
   ]) {
     const rejected = runCli(["-o", outDir, invalid], { env });

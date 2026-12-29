@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  applySubmitReplay,
+  nextPartUrlsAfterSourceChange,
   partitionReplayedJobs,
   postIdempotentJobs,
+  resolveQueueUrls,
 } from "../src/components/downloader/job-request.ts";
 
 function sampleJob(id = "00000000-0000-4000-8000-000000000001") {
@@ -211,4 +214,76 @@ test("partitionReplayedJobs separates expired replays so lists are not polluted 
     expired: [expiredMixed],
     expiredError: "fallback error",
   });
+});
+
+test("mixed-batch replay resets stale partUrls when refilling expired URLs so resubmission keeps the expired part", () => {
+  const part1 = "https://www.bilibili.com/video/BV1xx411c7mD?p=1";
+  const part2 = "https://www.bilibili.com/video/BV1xx411c7mD?p=2";
+  const part3 = "https://www.bilibili.com/video/BV1xx411c7mD?p=3";
+
+  // User pasted p=1 and p=2, then preview-selected p=1 -> p=2 and p=2 -> p=3.
+  let partUrls = {
+    [part1]: part2,
+    [part2]: part3,
+  };
+  assert.deepEqual(resolveQueueUrls([part1, part2], partUrls), [part2, part3]);
+
+  // Manual editing retains part selections for untouched links.
+  partUrls = nextPartUrlsAfterSourceChange(partUrls, [part1, part2]);
+  assert.deepEqual(partUrls, { [part1]: part2, [part2]: part3 });
+
+  // Mixed batch replay: part2 expired, part3 is still running.
+  const expiredPart2 = {
+    ...sampleJob("00000000-0000-4000-8000-000000000021"),
+    url: part2,
+    status: "error",
+    expired: true,
+    error: "This job expired or could not be recovered.",
+  };
+  const runningPart3 = {
+    ...sampleJob("00000000-0000-4000-8000-000000000022"),
+    url: part3,
+    status: "running",
+  };
+  const replay = applySubmitReplay({
+    created: [expiredPart2, runningPart3],
+    fallbackError: "fallback error",
+    unchangedSinceSubmit: true,
+  });
+  assert.deepEqual(replay, {
+    active: [runningPart3],
+    expiredError: "This job expired or could not be recovered.",
+    sourceUpdate: { value: part2, resetParts: true },
+  });
+
+  // Resetting parts clears `[part2]: part3` so resubmitting queues part2, not part3.
+  partUrls = nextPartUrlsAfterSourceChange(partUrls, [part2], replay.sourceUpdate.resetParts);
+  assert.deepEqual(partUrls, {});
+  assert.deepEqual(resolveQueueUrls([part2], partUrls), [part2]);
+
+  // Full-batch expiry keeps source & part selection intact; editing in flight skips overwriting input.
+  assert.deepEqual(
+    applySubmitReplay({
+      created: [expiredPart2],
+      fallbackError: "fallback error",
+      unchangedSinceSubmit: true,
+    }),
+    {
+      active: [],
+      expiredError: "This job expired or could not be recovered.",
+      sourceUpdate: null,
+    },
+  );
+  assert.deepEqual(
+    applySubmitReplay({
+      created: [expiredPart2, runningPart3],
+      fallbackError: "fallback error",
+      unchangedSinceSubmit: false,
+    }),
+    {
+      active: [runningPart3],
+      expiredError: "This job expired or could not be recovered.",
+      sourceUpdate: null,
+    },
+  );
 });
