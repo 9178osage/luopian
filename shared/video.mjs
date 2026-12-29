@@ -112,9 +112,9 @@ const FILE_EXT = /(?:\.[A-Za-z][A-Za-z0-9]{0,9}|\.7z)$/i;
 const TAIL_HAS_FILE_EXT =
   /\.(?:[A-Za-z][A-Za-z0-9]{0,9}|7z)(?:$|[#)\]）.,!?;:，。！？、；：…])/i;
 const WRAPPER_PAIRS = /** @type {const} */ ([
-  ["(", ")", /%28/gi, /%29/gi],
-  ["（", "）", /%ef%bc%88/gi, /%ef%bc%89/gi],
-  ["[", "]", /%5b/gi, /%5d/gi],
+  ["(", ")", "%28", "%29", /%28/gi, /%29/gi],
+  ["（", "）", "%ef%bc%88", "%ef%bc%89", /%ef%bc%88/gi, /%ef%bc%89/gi],
+  ["[", "]", "%5b", "%5d", /%5b/gi, /%5d/gi],
 ]);
 
 /**
@@ -135,10 +135,76 @@ function unmatchedCloserCount(text, open, close, encodedOpen, encodedClose) {
 /** @param {string} text */
 function hasUnmatchedCloser(text) {
   return WRAPPER_PAIRS.some(
-    ([open, close, encodedOpen, encodedClose]) =>
+    ([open, close, , , encodedOpen, encodedClose]) =>
       text.endsWith(close) &&
       unmatchedCloserCount(text, open, close, encodedOpen, encodedClose) > 0,
   );
+}
+
+/**
+ * Tracks unclosed wrapper openers (`(`, `（`, `[`) in text preceding a matched
+ * URL and cuts the URL at the first literal closer that closes one of those
+ * outer wrappers, while respecting nested literal or percent-encoded pairs
+ * inside the URL (such as `%28A)` or `(bar)`).
+ * @param {string} link
+ * @param {string} prefix
+ */
+function stripMatchedOuterWrapper(link, prefix) {
+  /** @type {Array<(typeof WRAPPER_PAIRS)[number]>} */
+  const outer = [];
+  for (const ch of prefix) {
+    const openPair = WRAPPER_PAIRS.find(([open]) => open === ch);
+    if (openPair) {
+      outer.push(openPair);
+      continue;
+    }
+    for (let i = outer.length - 1; i >= 0; i--) {
+      if (outer[i][1] === ch) {
+        outer.splice(i, 1);
+        break;
+      }
+    }
+  }
+  if (!outer.length) return link;
+
+  const outerKinds = new Set(outer);
+  const innerDepth = new Map(outer.map((pair) => [pair, 0]));
+  for (let index = 0; index < link.length; ) {
+    if (link[index] === "%") {
+      let matchedEncoded = false;
+      for (const pair of outerKinds) {
+        const [, , encodedOpen, encodedClose] = pair;
+        if (link.slice(index, index + encodedOpen.length).toLowerCase() === encodedOpen) {
+          innerDepth.set(pair, (innerDepth.get(pair) ?? 0) + 1);
+          index += encodedOpen.length;
+          matchedEncoded = true;
+          break;
+        }
+        if (link.slice(index, index + encodedClose.length).toLowerCase() === encodedClose) {
+          const current = innerDepth.get(pair) ?? 0;
+          if (current > 0) innerDepth.set(pair, current - 1);
+          index += encodedClose.length;
+          matchedEncoded = true;
+          break;
+        }
+      }
+      if (matchedEncoded) continue;
+    }
+
+    const ch = link[index];
+    for (const pair of outerKinds) {
+      const [open, close] = pair;
+      if (ch === open) {
+        innerDepth.set(pair, (innerDepth.get(pair) ?? 0) + 1);
+      } else if (ch === close) {
+        const current = innerDepth.get(pair) ?? 0;
+        if (current > 0) innerDepth.set(pair, current - 1);
+        else return link.slice(0, index);
+      }
+    }
+    index += 1;
+  }
+  return link;
 }
 
 /**
@@ -238,10 +304,11 @@ export function extractDownloadUrls(raw, includeFiles = true) {
         continue;
       }
     }
-    const links = line.match(/https?:\/\/[^\s<>"'{}《》〈〉【】「」『』]+/gi) ?? [];
-    for (const link of links) {
-      let candidate = trimCjkShareTail(link).replace(/[.,!?;:]+$/, "");
-      for (const [open, close, encodedOpen, encodedClose] of WRAPPER_PAIRS) {
+    for (const match of line.matchAll(/https?:\/\/[^\s<>"'{}《》〈〉【】「」『』]+/gi)) {
+      const prefix = line.slice(0, match.index ?? 0);
+      const unwrapped = stripMatchedOuterWrapper(match[0], prefix);
+      let candidate = trimCjkShareTail(unwrapped).replace(/[.,!?;:]+$/, "");
+      for (const [open, close, , , encodedOpen, encodedClose] of WRAPPER_PAIRS) {
         const unmatched = unmatchedCloserCount(candidate, open, close, encodedOpen, encodedClose);
         for (let index = 0; index < unmatched && candidate.endsWith(close); index++) {
           candidate = candidate.slice(0, -1);

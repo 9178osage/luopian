@@ -23,8 +23,10 @@ import {
   applySubmitReplay,
   nextPartUrlsAfterSourceChange,
   partitionReplayedJobs,
+  partUrlsForPasteSelection,
   postIdempotentJobs,
   resolveQueueUrls,
+  type PasteSelection,
   type PendingRequest,
 } from "./job-request";
 import { isActive, useDownloads } from "./use-downloads";
@@ -121,6 +123,7 @@ export function Studio() {
   }
   const mutation = useRef(false);
   const editRevision = useRef(0);
+  const pendingPaste = useRef<PasteSelection | null>(null);
   const submitRequest = useRef<PendingRequest | null>(null);
   const coverRequest = useRef<PendingRequest | null>(null);
   const redownloadRequest = useRef<PendingRequest | null>(null);
@@ -191,13 +194,45 @@ export function Studio() {
     return () => controller.abort();
   }, [engineRevision]);
 
-  function changeSource(value: string, { resetParts = false } = {}) {
+  function recordPasteSelection(target: HTMLTextAreaElement) {
+    const entry: PasteSelection = {
+      previousValue: target.value,
+      selectionStart: target.selectionStart ?? 0,
+      selectionEnd: target.selectionEnd ?? target.value.length,
+    };
+    pendingPaste.current = entry;
+    // Use a macrotask rather than queueMicrotask so `pendingPaste` stays alive
+    // across the microtask checkpoint between `paste` and `beforeinput`/`input`.
+    setTimeout(() => {
+      if (pendingPaste.current === entry) pendingPaste.current = null;
+    }, 0);
+  }
+
+  useEffect(() => {
+    const element = input.current;
+    if (!element) return;
+    const textarea = element;
+    function onBeforeInput(event: InputEvent) {
+      if (event.inputType === "insertFromPaste") recordPasteSelection(textarea);
+    }
+    textarea.addEventListener("beforeinput", onBeforeInput);
+    return () => textarea.removeEventListener("beforeinput", onBeforeInput);
+  }, []);
+
+  function changeSource(
+    value: string,
+    options: { resetParts?: boolean; pasteSelection?: PasteSelection } = {},
+  ) {
     editRevision.current += 1;
     setSource(value);
     setPreviewTarget("");
-    setPartUrls((current) =>
-      nextPartUrlsAfterSourceChange(current, extractVideoUrls(value), resetParts),
-    );
+    setPartUrls((current) => {
+      const nextLinks = extractVideoUrls(value);
+      const base = options.pasteSelection
+        ? partUrlsForPasteSelection(current, options.pasteSelection, extractVideoUrls)
+        : current;
+      return nextPartUrlsAfterSourceChange(base, nextLinks, options.resetParts ?? false);
+    });
     preview.reset();
     setError(null);
   }
@@ -425,7 +460,29 @@ export function Studio() {
               aria-describedby={sourceError ? "video-url-help video-url-error" : "video-url-help"}
               aria-invalid={Boolean(sourceError)}
               value={source}
-              onChange={(event) => changeSource(event.target.value)}
+              onPaste={(event) => recordPasteSelection(event.currentTarget)}
+              onChange={(event) => {
+                const native = event.nativeEvent as Partial<InputEvent> | undefined;
+                const inputType =
+                  typeof native?.inputType === "string" ? native.inputType : undefined;
+                const pasteSelection = pendingPaste.current;
+                pendingPaste.current = null;
+                if (
+                  pasteSelection &&
+                  pasteSelection.previousValue === source &&
+                  (inputType === undefined || inputType === "insertFromPaste")
+                ) {
+                  changeSource(event.target.value, { pasteSelection });
+                  return;
+                }
+                if (inputType === "insertFromPaste") {
+                  const pastedData = typeof native?.data === "string" ? native.data : null;
+                  const replacedAll = pastedData === null || pastedData === event.target.value;
+                  changeSource(event.target.value, { resetParts: replacedAll });
+                  return;
+                }
+                changeSource(event.target.value);
+              }}
               autoCapitalize="none"
               autoComplete="off"
               spellCheck={false}

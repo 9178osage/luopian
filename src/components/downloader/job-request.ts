@@ -41,6 +41,25 @@ export function partitionReplayedJobs(jobs: JobView[], fallbackError: string) {
 
 export type SourcePartMap = Record<string, string>;
 
+export type PasteSelection = {
+  previousValue: string;
+  selectionStart: number;
+  selectionEnd: number;
+};
+
+export function partUrlsForPasteSelection(
+  current: SourcePartMap,
+  { previousValue, selectionStart, selectionEnd }: PasteSelection,
+  extractLinks: (raw: string) => string[],
+): SourcePartMap {
+  if (selectionStart <= 0 && selectionEnd >= previousValue.length) return {};
+  const untouched = new Set([
+    ...extractLinks(previousValue.slice(0, selectionStart)),
+    ...extractLinks(previousValue.slice(selectionEnd)),
+  ]);
+  return Object.fromEntries(Object.entries(current).filter(([link]) => untouched.has(link)));
+}
+
 export function resolveQueueUrls(links: readonly string[], partUrls: SourcePartMap) {
   return [...new Set(links.map((link) => partUrls[link] ?? link))];
 }

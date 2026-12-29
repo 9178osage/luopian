@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { extractVideoUrls } from "../shared/video.mjs";
 import {
   applySubmitReplay,
   nextPartUrlsAfterSourceChange,
   partitionReplayedJobs,
+  partUrlsForPasteSelection,
   postIdempotentJobs,
   resolveQueueUrls,
 } from "../src/components/downloader/job-request.ts";
@@ -285,5 +287,48 @@ test("mixed-batch replay resets stale partUrls when refilling expired URLs so re
       expiredError: "This job expired or could not be recovered.",
       sourceUpdate: null,
     },
+  );
+});
+
+test("partUrlsForPasteSelection resets stale part mappings on select-all or replaced lines while preserving untouched edits", () => {
+  const part1 = "https://www.bilibili.com/video/BV1xx411c7mD?p=1";
+  const part2 = "https://www.bilibili.com/video/BV1xx411c7mD?p=2";
+  const part3 = "https://www.bilibili.com/video/BV1xx411c7mD?p=3";
+  const part4 = "https://www.bilibili.com/video/BV1xx411c7mD?p=4";
+  const previousValue = `${part1}\n${part2}`;
+  const current = { [part1]: part4, [part2]: part3 };
+
+  // Select-all paste clears every prior part mapping, even if pasted URL matches an old key.
+  assert.deepEqual(
+    partUrlsForPasteSelection(
+      current,
+      { previousValue, selectionStart: 0, selectionEnd: previousValue.length },
+      extractVideoUrls,
+    ),
+    {},
+  );
+
+  // Appending at the end leaves untouched links' part selections intact.
+  assert.deepEqual(
+    partUrlsForPasteSelection(
+      current,
+      {
+        previousValue,
+        selectionStart: previousValue.length,
+        selectionEnd: previousValue.length,
+      },
+      extractVideoUrls,
+    ),
+    current,
+  );
+
+  // Replacing only the second line clears `[part2]: part3` while preserving `[part1]: part4`.
+  assert.deepEqual(
+    partUrlsForPasteSelection(
+      current,
+      { previousValue, selectionStart: part1.length + 1, selectionEnd: previousValue.length },
+      extractVideoUrls,
+    ),
+    { [part1]: part4 },
   );
 });
