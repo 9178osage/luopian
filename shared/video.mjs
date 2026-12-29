@@ -108,23 +108,61 @@ export function extractVideoUrls(raw) {
   return extractDownloadUrls(raw, false);
 }
 
+const HARD_CJK_STOP = /[。！？；…]/;
+
+/**
+ * Strips trailing Chinese share-message copy from a URL candidate while
+ * preserving Chinese punctuation that belongs inside a filename, path, or query.
+ * @param {string} candidate
+ */
+function trimCjkShareTail(candidate) {
+  const schemeEnd = candidate.indexOf("://");
+  if (schemeEnd === -1) return candidate;
+  const punctPattern = /[，。！？、；：…]/g;
+  punctPattern.lastIndex = schemeEnd + 3;
+  for (let match = punctPattern.exec(candidate); match; match = punctPattern.exec(candidate)) {
+    const index = match.index;
+    const before = candidate.slice(0, index);
+    const punct = match[0];
+    const tail = candidate.slice(index + 1);
+    if (!tail) return before;
+    const beforeHasExt = /\.[A-Za-z0-9]{1,10}$/.test(before);
+    // URL path or query structure continues after this punctuation.
+    if (/[/?&=]/.test(tail)) continue;
+    // The segment immediately after this punctuation ends in a file extension
+    // (e.g. `/旅行，夏天.zip`, `/照片：春游.jpg`, `/旅行，夏天.zip。请查收`).
+    if (
+      !(punct === "。" && beforeHasExt) &&
+      /^[^，。！？、；：…]*\.[A-Za-z0-9]{1,10}(?:$|[，。！？、；：…])/.test(tail)
+    ) {
+      continue;
+    }
+    if (HARD_CJK_STOP.test(punct) || beforeHasExt || /[A-Za-z0-9_)\]）-]$/.test(before)) {
+      return before;
+    }
+  }
+  return candidate;
+}
+
 /** @param {unknown} raw @param {boolean} [includeFiles] @returns {string[]} */
 export function extractDownloadUrls(raw, includeFiles = true) {
   if (typeof raw !== "string" || raw.length > MAX_SHARE_TEXT) return [];
 
   const urls = new Set();
-  for (const line of raw.split(/\r?\n|[,，、；;。](?=https?:\/\/)/i)) {
+  for (const line of raw.split(/\r?\n|[,，、；;。！？…](?=[^\s/?&=]*https?:\/\/)/i)) {
     const whole = line.trim();
-    if (/^https?:\/\/[^\s<>"'{}，。！？、；：…「」『』【】《》〈〉]+$/i.test(whole)) {
-      const url = normalizeVideoUrl(whole) ?? (includeFiles ? normalizeFileUrl(whole) : null);
+    if (/^https?:\/\/[^\s<>"'{}「」『』【】《》〈〉]+$/i.test(whole)) {
+      const candidate = trimCjkShareTail(whole);
+      const url =
+        normalizeVideoUrl(candidate) ?? (includeFiles ? normalizeFileUrl(candidate) : null);
       if (url) {
         urls.add(url);
         continue;
       }
     }
-    const links = line.match(/https?:\/\/[^\s<>"'{}，。！？、；：…《》〈〉【】「」『』]+/gi) ?? [];
+    const links = line.match(/https?:\/\/[^\s<>"'{}《》〈〉【】「」『』]+/gi) ?? [];
     for (const link of links) {
-      let candidate = link.replace(/[.,!?;:]+$/, "");
+      let candidate = trimCjkShareTail(link).replace(/[.,!?;:]+$/, "");
       for (const [open, close] of [
         ["(", ")"],
         ["（", "）"],

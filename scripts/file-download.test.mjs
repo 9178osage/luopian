@@ -100,6 +100,35 @@ test("recognizes video and file URLs without treating known video playlists as f
   assert.deepEqual(extractDownloadUrls(cjkPath), [normalizeFileUrl(cjkPath)]);
   const encodedPunct = "https://example.org/file.zip?note=%E3%80%82";
   assert.deepEqual(extractDownloadUrls(encodedPunct), [encodedPunct]);
+
+  for (const rawUrl of [
+    "https://example.org/旅行，夏天.zip",
+    "https://example.org/照片：春游.jpg",
+    "https://example.org/a.zip?name=报告，最终版&part=2",
+    "https://example.org/a.zip?name=报告，最终版",
+    "https://example.org/目录，一/文档：二.pdf",
+    "https://example.org/报告！最终版.pdf",
+    "https://example.org/2026，夏天.zip",
+    "https://example.org/旅行%EF%BC%8C夏天.zip",
+  ]) {
+    assert.deepEqual(extractDownloadUrls(rawUrl), [normalizeFileUrl(rawUrl)], rawUrl);
+  }
+  assert.deepEqual(extractDownloadUrls("下载 https://example.org/旅行，夏天.zip"), [
+    normalizeFileUrl("https://example.org/旅行，夏天.zip"),
+  ]);
+  for (const [shareInput, expected] of [
+    ["https://example.org/旅行，夏天.zip。请查收", "https://example.org/旅行，夏天.zip"],
+    ["https://example.org/照片：春游.jpg，发给你了", "https://example.org/照片：春游.jpg"],
+    ["https://example.org/a.zip?name=报告，最终版。请查收", "https://example.org/a.zip?name=报告，最终版"],
+    ["https://example.org/a.zip?token=123，请查收", "https://example.org/a.zip?token=123"],
+    ["下载 https://example.org/旅行，夏天.zip。请查收", "https://example.org/旅行，夏天.zip"],
+  ]) {
+    assert.deepEqual(extractDownloadUrls(shareInput), [normalizeFileUrl(expected)], shareInput);
+  }
+  assert.deepEqual(extractDownloadUrls("https://example.org/a.zip。请看https://example.org/b.zip"), [
+    "https://example.org/a.zip",
+    "https://example.org/b.zip",
+  ]);
 });
 
 test(
@@ -1367,5 +1396,50 @@ console.log(JSON.stringify({ id: started.id }));`;
     assert.deepEqual(partialRanges, [null, "bytes=131072-"]);
     const publishedPartial = await readFile(path.join(partialDir, partialId, "files", "bundle.bin"));
     assert.equal(createHash("sha256").update(publishedPartial).digest("hex"), expectedHash);
+  },
+);
+
+test(
+  "CLI preserves Chinese punctuation inside file URLs and query parameters end-to-end",
+  { skip: curlMissing },
+  async (t) => {
+    const requested = [];
+    const server = await fixture(t, (req, res) => {
+      requested.push(req.url);
+      if (req.url === "/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip") {
+        return res.end("summer-zip-bytes");
+      }
+      if (
+        req.url ===
+        "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2"
+      ) {
+        return res.end("final-report-bytes");
+      }
+      res.writeHead(404).end();
+    });
+    if (!server) return;
+    const base = new URL(server.url).origin;
+    await exec(
+      process.execPath,
+      [cli, "-o", server.directory, `${base}/旅行，夏天.zip`],
+      { env },
+    );
+    await exec(
+      process.execPath,
+      [cli, "-o", server.directory, `${base}/a.zip?name=报告，最终版&part=2`],
+      { env },
+    );
+    assert.deepEqual(requested, [
+      "/%E6%97%85%E8%A1%8C%EF%BC%8C%E5%A4%8F%E5%A4%A9.zip",
+      "/a.zip?name=%E6%8A%A5%E5%91%8A%EF%BC%8C%E6%9C%80%E7%BB%88%E7%89%88&part=2",
+    ]);
+    assert.equal(
+      await readFile(path.join(server.directory, "旅行，夏天.zip"), "utf8"),
+      "summer-zip-bytes",
+    );
+    assert.equal(
+      await readFile(path.join(server.directory, "a.zip"), "utf8"),
+      "final-report-bytes",
+    );
   },
 );

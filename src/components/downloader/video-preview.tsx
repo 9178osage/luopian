@@ -36,11 +36,11 @@ export function VideoPreviewCard({
   const partKey = `${preview.url}\0${part ?? ""}`;
   const [syncedKey, setSyncedKey] = useState(partKey);
   const [customPart, setCustomPart] = useState(part != null ? String(part) : "");
-  const [partError, setPartError] = useState<string | null>(null);
+  const [partInvalid, setPartInvalid] = useState(false);
   if (syncedKey !== partKey) {
     setSyncedKey(partKey);
     setCustomPart(part != null ? String(part) : "");
-    setPartError(null);
+    setPartInvalid(false);
   }
 
   function jumpToPart() {
@@ -52,10 +52,10 @@ export function VideoPreviewCard({
       parsed < 1 ||
       parsed > preview.totalParts
     ) {
-      setPartError(text.invalidPart(preview.totalParts));
+      setPartInvalid(true);
       return;
     }
-    setPartError(null);
+    setPartInvalid(false);
     if (parsed !== part) onPartChange(parsed);
   }
 
@@ -152,11 +152,11 @@ export function VideoPreviewCard({
                   max={preview.totalParts}
                   step={1}
                   aria-label={text.partNumber}
-                  aria-invalid={Boolean(partError)}
+                  aria-invalid={partInvalid}
                   value={customPart}
                   onChange={(event) => {
                     setCustomPart(event.target.value);
-                    setPartError(null);
+                    setPartInvalid(false);
                   }}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
@@ -170,9 +170,9 @@ export function VideoPreviewCard({
                   {text.goToPart}
                 </Button>
               </div>
-              {partError && (
+              {partInvalid && (
                 <p role="alert" className="mt-1 text-xs text-danger">
-                  {partError}
+                  {text.invalidPart(preview.totalParts)}
                 </p>
               )}
             </div>
