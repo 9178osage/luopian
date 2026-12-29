@@ -20,6 +20,7 @@ import {
   normalizeVideoUrl,
   VIDEO_FILENAME,
   videoArgs,
+  videoFilename,
 } from "../shared/video.mjs";
 
 const id = "abcDEF123_9";
@@ -220,10 +221,7 @@ test("CLI saves a video from piped share text to the exact output directory", (t
   assert.equal(args.at(-1), url);
   assert.ok(!args.includes(outDir));
   assert.equal(readFileSync(path.join(outDir, "example.mp4"), "utf8"), "sample video bytes");
-  assert.equal(
-    args[args.indexOf("--output") + 1],
-    VIDEO_FILENAME.replace(".%(ext)s", " [1080p].%(ext)s"),
-  );
+  assert.equal(args[args.indexOf("--output") + 1], videoFilename("mp4", "hd1080"));
   assert.ok(args.includes("bv*[height<=1080]+ba/b[height<=1080]"));
 });
 

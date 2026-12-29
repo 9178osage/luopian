@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import { brewPathEnv, resolveTools } from "../cli/tools.mjs";
 import {
   classifyVideoError,
   extractVideoUrls,
@@ -122,6 +127,7 @@ test("recognizes resumable yt-dlp leftovers but not finished files", () => {
     "片段 [abcDEF123_9].mp4.ytdl",
     "片段 [abcDEF123_9].f137.mp4",
     "片段 [abcDEF123_9] [1080p].f140.m4a",
+    "片段 [abcDEF123_9] [720p].f140.m4a",
   ]) {
     assert.equal(isVideoScratch(name), true, name);
   }
@@ -181,3 +187,156 @@ test("classifies shared video availability, sign-in, format, and live errors", (
   assert.equal(classifyVideoError("This live event will begin in 2 hours."), "upcoming");
   assert.equal(classifyVideoError("Some unknown extractor detail"), null);
 });
+
+const realYtdlp = (() => {
+  const { ytdlp } = resolveTools();
+  if (/\.[cm]?js$/i.test(ytdlp)) return null;
+  const result = spawnSync(ytdlp, ["--version"], {
+    env: brewPathEnv(),
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  return result.status === 0 ? ytdlp : null;
+})();
+
+test("capped 1080p output template uses dynamic height instead of hardcoded 1080p", () => {
+  const mp4 = videoFilename("mp4", "hd1080");
+  assert.equal(mp4, VIDEO_FILENAME.replace(".%(ext)s", "%(height& [{}p]|)s.%(ext)s"));
+  assert.ok(!mp4.includes("[1080p]"));
+  assert.equal(
+    videoFilename("mp4-silent", "hd1080"),
+    VIDEO_FILENAME.replace(".%(ext)s", " [silent]%(height& [{}p]|)s.%(ext)s"),
+  );
+  assert.equal(videoFilename("mp4", "best"), VIDEO_FILENAME);
+  assert.equal(videoFilename("mp3", "hd1080"), VIDEO_FILENAME);
+  assert.equal(videoFilename("cover", "hd1080"), VIDEO_FILENAME);
+});
+
+test(
+  "yt-dlp expands hd1080 output templates using actual selected stream resolution",
+  { skip: !realYtdlp },
+  (t) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "luopian-tpl-test-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const env = brewPathEnv();
+    const base = {
+      id: "abcDEF123_9",
+      title: "Demo",
+      extractor: "test",
+      webpage_url: "https://example.test/v",
+    };
+    const cases = [
+      {
+        name: "merged-1080",
+        info: {
+          ...base,
+          formats: [
+            {
+              format_id: "137",
+              ext: "mp4",
+              height: 1080,
+              vcodec: "avc1",
+              acodec: "none",
+              url: "https://example.test/v.mp4",
+            },
+            {
+              format_id: "140",
+              ext: "m4a",
+              vcodec: "none",
+              acodec: "mp4a",
+              url: "https://example.test/a.m4a",
+            },
+          ],
+        },
+        extra: ["-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4"],
+        template: videoFilename("mp4", "hd1080"),
+        expected: "Demo [abcDEF123_9] [1080p].mp4",
+      },
+      {
+        name: "merged-720-under-1080-cap",
+        info: {
+          ...base,
+          formats: [
+            {
+              format_id: "136",
+              ext: "mp4",
+              height: 720,
+              vcodec: "avc1",
+              acodec: "none",
+              url: "https://example.test/v.mp4",
+            },
+            {
+              format_id: "140",
+              ext: "m4a",
+              vcodec: "none",
+              acodec: "mp4a",
+              url: "https://example.test/a.m4a",
+            },
+          ],
+        },
+        extra: ["-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4"],
+        template: videoFilename("mp4", "hd1080"),
+        expected: "Demo [abcDEF123_9] [720p].mp4",
+      },
+      {
+        name: "silent-720",
+        info: {
+          ...base,
+          formats: [
+            {
+              format_id: "136",
+              ext: "mp4",
+              height: 720,
+              vcodec: "avc1",
+              acodec: "none",
+              url: "https://example.test/v.mp4",
+            },
+          ],
+        },
+        extra: ["-f", "bv[height<=1080]/b[height<=1080]", "--merge-output-format", "mp4"],
+        template: videoFilename("mp4-silent", "hd1080"),
+        expected: "Demo [abcDEF123_9] [silent] [720p].mp4",
+      },
+      {
+        name: "missing-height",
+        info: {
+          ...base,
+          formats: [
+            {
+              format_id: "1",
+              ext: "mp4",
+              vcodec: "avc1",
+              acodec: "mp4a",
+              url: "https://example.test/v.mp4",
+            },
+          ],
+        },
+        extra: [],
+        template: videoFilename("mp4", "hd1080"),
+        expected: "Demo [abcDEF123_9].mp4",
+      },
+    ];
+
+    for (const item of cases) {
+      const infoPath = path.join(dir, `${item.name}.info.json`);
+      writeFileSync(infoPath, JSON.stringify(item.info));
+      const result = spawnSync(
+        realYtdlp,
+        [
+          "--ignore-config",
+          "--simulate",
+          "--load-info-json",
+          infoPath,
+          ...item.extra,
+          "-o",
+          item.template,
+          "--print",
+          "filename",
+        ],
+        { env, encoding: "utf8", timeout: 10000 },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), item.expected, item.name);
+    }
+  },
+);

@@ -203,7 +203,8 @@ export function outputPrintSpec(output) {
 /** @param {Output} output @param {Quality} quality */
 export function videoFilename(output, quality) {
   const mode = output === "mp4-silent" ? " [silent]" : "";
-  const resolution = outputUsesQuality(output) && quality === "hd1080" ? " [1080p]" : "";
+  const resolution =
+    outputUsesQuality(output) && quality === "hd1080" ? "%(height& [{}p]|)s" : "";
   return VIDEO_FILENAME.replace(".%(ext)s", `${mode}${resolution}.%(ext)s`);
 }
 
