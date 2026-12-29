@@ -2152,9 +2152,36 @@ function pruneRequestCache(now = Date.now()) {
   }
 }
 
-function refreshCachedResult<Result extends JobView | JobView[]>(result: Result): Result {
-  const latest = (view: JobView) => store.jobs.get(view.id)?.view ?? view;
-  return (Array.isArray(result) ? result.map(latest) : latest(result)) as Result;
+async function refreshCachedResult<Result extends JobView | JobView[]>(
+  result: Result,
+  locale: Locale,
+): Promise<Result> {
+  const latest = async (view: JobView): Promise<JobView> => {
+    const job = store.jobs.get(view.id);
+    if (job && !hasExpired(job)) return currentView(job, true);
+    if (view.status === "done") {
+      const missing: JobView = {
+        ...view,
+        status: "error",
+        percent: null,
+        speed: null,
+        eta: null,
+        filename: null,
+        bytes: null,
+        error: downloadMessages(locale).missingFile,
+      };
+      delete missing.resumable;
+      delete missing.stage;
+      delete missing.track;
+      delete missing.recovering;
+      return missing;
+    }
+    return view;
+  };
+  if (Array.isArray(result)) {
+    return (await Promise.all(result.map(latest))) as Result;
+  }
+  return (await latest(result)) as Result;
 }
 
 function withRequestId<Result extends JobView | JobView[]>(
@@ -2171,7 +2198,7 @@ function withRequestId<Result extends JobView | JobView[]>(
       return Promise.reject(new DownloadError(downloadMessages(locale).requestConflict, 409));
     }
     if (existing.pending) return existing.pending as Promise<Result>;
-    return Promise.resolve(refreshCachedResult(existing.result as Result));
+    return refreshCachedResult(existing.result as Result, locale);
   }
   const entry: RequestCacheEntry = { fingerprint, createdAt: Date.now() };
   let task: Promise<Result>;

@@ -4830,3 +4830,53 @@ portable(
     assert.match(zhDone.error, /地区限制/);
   },
 );
+
+portable(
+  "replaying a requestId verifies current output availability instead of returning stale done state",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const batchReq = `replay-batch-${randomUUID()}`;
+    const [batchJob] = await engine.enqueueJobs({
+      urls: [video(good)],
+      output: "mp4",
+      requestId: batchReq,
+      lang: "en",
+    });
+    const batchDone = await waitFor(batchJob, (item) => item.status === "done");
+    await rm(path.join(root, batchDone.id, "files", batchDone.filename));
+
+    const [replayedBatch] = await engine.enqueueJobs({
+      urls: [video(good)],
+      output: "mp4",
+      requestId: batchReq,
+      lang: "en",
+    });
+    assert.equal(replayedBatch.id, batchDone.id);
+    assert.equal(replayedBatch.status, "error");
+    assert.match(replayedBatch.error, /expired or could not be read/i);
+    assert.equal((await engine.getJob(batchDone.id)).status, "error");
+    assert.equal((await engine.openJobFile(batchDone.id, "en")).status, 404);
+
+    const singleReq = `replay-single-${randomUUID()}`;
+    const singleJob = await engine.startJob({
+      url: video(good),
+      quality: "best",
+      requestId: singleReq,
+      lang: "en",
+    });
+    const singleDone = await waitFor(singleJob, (item) => item.status === "done");
+    await rm(path.join(root, singleDone.id, "files", singleDone.filename));
+
+    const replayedSingle = await engine.startJob({
+      url: video(good),
+      quality: "best",
+      requestId: singleReq,
+      lang: "en",
+    });
+    assert.equal(replayedSingle.id, singleDone.id);
+    assert.equal(replayedSingle.status, "error");
+    assert.match(replayedSingle.error, /expired or could not be read/i);
+    assert.equal((await engine.getJob(singleDone.id)).status, "error");
+    assert.equal((await engine.openJobFile(singleDone.id, "en")).status, 404);
+  },
+);

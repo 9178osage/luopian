@@ -1,0 +1,61 @@
+import { abortSignalTimeout } from "../../lib/abort-signal.ts";
+import type { JobView } from "../../lib/downloader/types.ts";
+
+export type PendingRequest = { key: string; id: string };
+
+export function createRequestId() {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+  );
+}
+
+export function getOrCreateRequestId(
+  slot: { current: PendingRequest | null },
+  key: string,
+  makeId: () => string = createRequestId,
+) {
+  if (slot.current?.key === key) return slot.current.id;
+  const id = makeId();
+  slot.current = { key, id };
+  return id;
+}
+
+function isTerminalClientError(status: number) {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+export async function postIdempotentJobs({
+  slot,
+  key,
+  payload,
+  fallbackError,
+  timeoutMs = 12_000,
+  fetchImpl = fetch,
+  makeId = createRequestId,
+}: {
+  slot: { current: PendingRequest | null };
+  key: string;
+  payload: Record<string, unknown>;
+  fallbackError: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  makeId?: () => string;
+}): Promise<JobView[]> {
+  const requestId = getOrCreateRequestId(slot, key, makeId);
+  const response = await fetchImpl("/api/jobs", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...payload, requestId }),
+    signal: abortSignalTimeout(timeoutMs),
+  });
+  if (response.ok) {
+    const data = (await response.json()) as unknown;
+    if (!Array.isArray(data)) throw new Error(fallbackError);
+    slot.current = null;
+    return data as JobView[];
+  }
+  const data = (await response.json().catch(() => null)) as { error?: unknown } | null;
+  if (isTerminalClientError(response.status)) slot.current = null;
+  throw new Error(typeof data?.error === "string" && data.error ? data.error : fallbackError);
+}

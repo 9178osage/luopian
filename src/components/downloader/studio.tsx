@@ -19,28 +19,13 @@ import { cn } from "@/lib/cn";
 import type { EngineInfo, JobView } from "@/lib/downloader/types";
 import { copy } from "@/lib/i18n";
 import { DownloadRow } from "./download-row";
+import { postIdempotentJobs, type PendingRequest } from "./job-request";
 import { isActive, useDownloads } from "./use-downloads";
 import { useVideoPreview } from "./use-video-preview";
 import { VideoPreviewCard } from "./video-preview";
 
 const QUALITIES = ["best", "hd1080"] as const;
 type JobAction = "cancel" | "retry";
-
-type PendingRequest = { key: string; id: string };
-
-function createRequestId() {
-  return (
-    globalThis.crypto?.randomUUID?.() ??
-    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
-  );
-}
-
-function getOrCreateRequestId(ref: { current: PendingRequest | null }, key: string) {
-  if (ref.current?.key === key) return ref.current.id;
-  const id = createRequestId();
-  ref.current = { key, id };
-  return id;
-}
 
 async function responseJson<Result>(response: Response, fallback: string): Promise<Result> {
   if (response.ok) return response.json();
@@ -248,35 +233,30 @@ export function Studio() {
     const submittedRevision = editRevision.current;
     const selectedQuality = outputUsesQuality(output) ? quality : "best";
     const accelerated = hasFiles && aria2Available && accelerate;
-    const requestId = getOrCreateRequestId(
-      submitRequest,
-      JSON.stringify({
-        revision: submittedRevision,
-        urls: queueUrls,
-        output,
-        quality: selectedQuality,
-        accelerate: accelerated,
-      }),
-    );
+    const requestKey = JSON.stringify({
+      revision: submittedRevision,
+      urls: queueUrls,
+      output,
+      quality: selectedQuality,
+      accelerate: accelerated,
+    });
     mutation.current = true;
     setPending({ action: "start" });
     setError(null);
     try {
-      const response = await fetch("/api/jobs", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      const created = await postIdempotentJobs({
+        slot: submitRequest,
+        key: requestKey,
+        payload: {
           urls: queueUrls,
           output,
           quality: outputUsesQuality(output) ? quality : undefined,
           accelerate: accelerated,
-          requestId,
           lang: locale,
-        }),
-        signal: abortSignalTimeout(12000),
+        },
+        fallbackError: text.cantStart,
       });
-      if (response.ok || response.status < 500) submitRequest.current = null;
-      refresh(await responseJson<JobView[]>(response, text.cantStart));
+      refresh(created);
       if (editRevision.current === submittedRevision) changeSource("");
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
@@ -290,24 +270,21 @@ export function Studio() {
   async function downloadPreviewCover() {
     if (!preview.result || !canQueue || !videoReady || mutation.current) return;
     const coverUrl = preview.result.details.url;
-    const requestId = getOrCreateRequestId(coverRequest, coverUrl);
     mutation.current = true;
     setPending({ action: "cover" });
     setError(null);
     try {
-      const response = await fetch("/api/jobs", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      const created = await postIdempotentJobs({
+        slot: coverRequest,
+        key: coverUrl,
+        payload: {
           urls: [coverUrl],
           output: "cover",
-          requestId,
           lang: locale,
-        }),
-        signal: abortSignalTimeout(12000),
+        },
+        fallbackError: text.cantStart,
       });
-      if (response.ok || response.status < 500) coverRequest.current = null;
-      refresh(await responseJson<JobView[]>(response, text.cantStart));
+      refresh(created);
     } catch (cause) {
       setError(cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart);
       refresh();
@@ -319,34 +296,28 @@ export function Studio() {
 
   async function redownloadJob(job: JobView) {
     if (!canQueue || mutation.current) return;
-    const requestId = getOrCreateRequestId(redownloadRequest, job.id);
     mutation.current = true;
     setPending({ action: "redownload", id: job.id });
     setJobError(null);
     try {
-      const response = await fetch("/api/jobs", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(
-          job.file
-            ? {
-                urls: [job.url],
-                accelerate: job.file === "aria2",
-                requestId,
-                lang: locale,
-              }
-            : {
-                urls: [job.url],
-                output: job.output ?? "mp4",
-                quality: outputUsesQuality(job.output ?? "mp4") ? job.quality : undefined,
-                requestId,
-                lang: locale,
-              },
-        ),
-        signal: abortSignalTimeout(12000),
+      const created = await postIdempotentJobs({
+        slot: redownloadRequest,
+        key: job.id,
+        payload: job.file
+          ? {
+              urls: [job.url],
+              accelerate: job.file === "aria2",
+              lang: locale,
+            }
+          : {
+              urls: [job.url],
+              output: job.output ?? "mp4",
+              quality: outputUsesQuality(job.output ?? "mp4") ? job.quality : undefined,
+              lang: locale,
+            },
+        fallbackError: text.cantStart,
       });
-      if (response.ok || response.status < 500) redownloadRequest.current = null;
-      refresh(await responseJson<JobView[]>(response, text.cantStart));
+      refresh(created);
     } catch (cause) {
       const message =
         cause instanceof Error && cause.name === "Error" ? cause.message : text.cantStart;
