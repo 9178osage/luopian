@@ -81,6 +81,25 @@ test("recognizes video and file URLs without treating known video playlists as f
   assert.deepEqual(extractDownloadUrls("下载 (https://example.com/Report(1).pdf)，试试看"), [
     "https://example.com/Report(1).pdf",
   ]);
+  assert.deepEqual(extractDownloadUrls("https://example.org/a.zip。请查收"), [
+    "https://example.org/a.zip",
+  ]);
+  assert.deepEqual(extractDownloadUrls("https://example.org/a.zip，请查收"), [
+    "https://example.org/a.zip",
+  ]);
+  assert.deepEqual(extractDownloadUrls("https://example.org/a.zip！快看"), [
+    "https://example.org/a.zip",
+  ]);
+  assert.deepEqual(extractDownloadUrls("https://example.org/a.zip；备用"), [
+    "https://example.org/a.zip",
+  ]);
+  assert.deepEqual(extractDownloadUrls("https://example.org/a.zip。"), [
+    "https://example.org/a.zip",
+  ]);
+  const cjkPath = "https://example.org/中文文件名.zip";
+  assert.deepEqual(extractDownloadUrls(cjkPath), [normalizeFileUrl(cjkPath)]);
+  const encodedPunct = "https://example.org/file.zip?note=%E3%80%82";
+  assert.deepEqual(extractDownloadUrls(encodedPunct), [encodedPunct]);
 });
 
 test(

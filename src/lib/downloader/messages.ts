@@ -1,3 +1,4 @@
+import type { Output, VideoErrorKind } from "../../../shared/video.mjs";
 import type { Locale } from "../i18n.ts";
 
 const zh = {
@@ -99,4 +100,22 @@ const en: typeof zh = {
 
 export function downloadMessages(locale: Locale) {
   return locale === "en" ? en : zh;
+}
+
+export function videoErrorMessage(kind: VideoErrorKind, locale: Locale, output?: Output): string {
+  const messages = downloadMessages(locale);
+  switch (kind) {
+    case "live":
+      return messages.live;
+    case "upcoming":
+      return messages.upcoming;
+    case "post_live":
+      return messages.postLive;
+    case "restricted":
+      return messages.restricted;
+    case "unavailable":
+      return messages.unavailable;
+    case "format":
+      return output === "mp3" ? messages.audioFormat : messages.format;
+  }
 }

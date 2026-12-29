@@ -29,6 +29,7 @@ const exec = promisify(execFile);
 const engineUrl = new URL("../src/lib/downloader/engine.server.ts", import.meta.url).href;
 const good = "AbCdEf01234";
 const failure = "Fail0123456";
+const geoBlockedVideo = "Geo01234567";
 const ambiguous = "Ambi0123456";
 const hanging = "Wait0123456";
 const largeVideo = "Large012345";
@@ -216,6 +217,9 @@ if (id === "${hanging}" || url.href === "${biliHanging}") {
   process.exitCode = 1;
 } else if (id === "${earlyLiveVideo}") {
   console.error("ERROR: [youtube] ${earlyLiveVideo}: Live stream recording is not available.");
+  process.exitCode = 1;
+} else if (id === "${geoBlockedVideo}") {
+  console.error("ERROR: [youtube] ${geoBlockedVideo}: This video may be deleted or geo-restricted");
   process.exitCode = 1;
 } else if (id === "${emptyExitVideo}" || url.href === "${biliPlaylist}") {
   // Simulates yt-dlp exiting 0 with no output (or breaking on Bilibili playlist items).
@@ -4810,5 +4814,19 @@ portable(
         { status: 400 },
       );
     }
+  },
+);
+
+portable(
+  "desktop classifies deleted and geo-restricted download errors consistently across locales",
+  async (t) => {
+    mockDisk(t, async () => ampleDisk);
+    const enJob = await engine.startJob({ url: video(geoBlockedVideo), quality: "best", lang: "en" });
+    const enDone = await waitFor(enJob, (item) => item.status === "error");
+    assert.match(enDone.error, /unavailable/i);
+
+    const zhJob = await engine.startJob({ url: video(geoBlockedVideo), quality: "best", lang: "zh" });
+    const zhDone = await waitFor(zhJob, (item) => item.status === "error");
+    assert.match(zhDone.error, /地区限制/);
   },
 );

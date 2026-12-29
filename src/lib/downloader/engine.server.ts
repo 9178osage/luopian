@@ -27,11 +27,11 @@ import {
 } from "../../../shared/direct-download.mjs";
 import {
   classifyVerifyFailure,
+  classifyVideoError,
   isOutput,
   isQuality,
   isVideoScratch,
   LIVE_PRINT_TEMPLATE,
-  liveStateFromError,
   MAX_BATCH_URLS,
   normalizeFileUrl,
   normalizeVideoUrl,
@@ -47,7 +47,7 @@ import {
   type Output,
 } from "../../../shared/video.mjs";
 import { parseLocale, type Locale } from "../i18n.ts";
-import { downloadMessages } from "./messages.ts";
+import { downloadMessages, videoErrorMessage } from "./messages.ts";
 import {
   applyProgressPatch,
   createProgressTracker,
@@ -1347,24 +1347,14 @@ function recordLine(job: Job, line: string, stdout: boolean) {
   }
 }
 
-function liveMessage(state: LiveRejection, messages: ReturnType<typeof downloadMessages>) {
-  if (state === "upcoming") return messages.upcoming;
-  if (state === "post_live") return messages.postLive;
-  return messages.live;
-}
-
 function explainFailure(job: Job): string {
   const messages = downloadMessages(job.locale);
   const detail = job.toolError;
   if (job.view.file) return detail ?? messages.fileFailed;
-  const live = job.liveState ?? liveStateFromError(detail);
-  if (live) return liveMessage(live, messages);
+  if (job.liveState) return videoErrorMessage(job.liveState, job.locale, job.view.output);
   if (!detail) return messages.failed;
-  if (/sign[ -]?in|log[ -]?in|confirm you.re not a bot/i.test(detail)) return messages.restricted;
-  if (/unavailable|private video|removed/i.test(detail)) return messages.unavailable;
-  if (/requested format|no video formats/i.test(detail)) {
-    return job.view.output === "mp3" ? messages.audioFormat : messages.format;
-  }
+  const kind = classifyVideoError(detail);
+  if (kind) return videoErrorMessage(kind, job.locale, job.view.output);
   return detail;
 }
 
@@ -1519,7 +1509,7 @@ async function finishJob(job: Job, code: number | null, signal: NodeJS.Signals |
           job,
           "error",
           job.liveState
-            ? liveMessage(job.liveState, messages)
+            ? videoErrorMessage(job.liveState, job.locale)
             : job.view.output === "cover"
               ? messages.noCover
               : messages.missingOutput,

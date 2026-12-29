@@ -2,17 +2,17 @@ import { stripVTControlCharacters } from "node:util";
 
 import { spawnTool } from "../../../shared/process-lifetime.mjs";
 import {
+  classifyVideoError,
   LIVE_PRINT_TEMPLATE,
   liveStateFromError,
   normalizeVideoUrl,
   parseLiveState,
   resolveVideoUrl,
   videoArgs,
-  type LiveRejection,
 } from "../../../shared/video.mjs";
 import type { Locale } from "../i18n.ts";
 import { DownloadError, getTools, stopProcess } from "./engine.server.ts";
-import { downloadMessages } from "./messages.ts";
+import { downloadMessages, videoErrorMessage } from "./messages.ts";
 
 export type VideoPreview = {
   url: string;
@@ -22,7 +22,10 @@ export type VideoPreview = {
   maxHeight: number | null;
   heights: number[];
   parts: { number: number; title: string }[];
+  totalParts: number;
+  partsTruncated: boolean;
   selectedPart: number | null;
+  limited?: true;
 };
 
 const descriptions = {
@@ -105,21 +108,10 @@ function runProbe(command: string, args: string[], env: NodeJS.ProcessEnv, signa
   });
 }
 
-function liveMessage(state: LiveRejection, messages: ReturnType<typeof downloadMessages>) {
-  if (state === "upcoming") return messages.upcoming;
-  if (state === "post_live") return messages.postLive;
-  return messages.live;
-}
-
 // The same categories as a failed download, so the preview names the actual problem.
 function explainProbeFailure(detail: string | null, locale: Locale) {
-  const messages = downloadMessages(locale);
-  const live = liveStateFromError(detail);
-  if (live) return liveMessage(live, messages);
-  if (!detail) return descriptions[locale].failed;
-  if (/sign[ -]?in|log[ -]?in|confirm you.re not a bot/i.test(detail)) return messages.restricted;
-  if (/unavailable|private video|removed/i.test(detail)) return messages.unavailable;
-  return descriptions[locale].failed;
+  const kind = classifyVideoError(detail);
+  return kind ? videoErrorMessage(kind, locale) : descriptions[locale].failed;
 }
 
 function coverUrl(value: unknown, bilibili: boolean): string | null {
@@ -138,12 +130,20 @@ function coverUrl(value: unknown, bilibili: boolean): string | null {
   }
 }
 
-async function bilibiliParts(url: URL, signal: AbortSignal): Promise<VideoPreview["parts"]> {
+type PartList = {
+  parts: VideoPreview["parts"];
+  totalParts: number;
+  partsTruncated: boolean;
+};
+
+async function bilibiliParts(url: URL, signal: AbortSignal): Promise<PartList> {
+  const empty: PartList = { parts: [], totalParts: 0, partsTruncated: false };
   const id = url.pathname.split("/").at(-1)!;
   const endpoint = new URL("https://api.bilibili.com/x/player/pagelist");
   if (id.startsWith("BV")) endpoint.searchParams.set("bvid", id);
   else endpoint.searchParams.set("aid", id.slice(2));
   const parts = new Map<number, string>();
+  const seen = new Set<number>();
   try {
     // The part list is optional. Its availability should not hold up the metadata preview.
     const response = await fetch(endpoint, {
@@ -153,30 +153,52 @@ async function bilibiliParts(url: URL, signal: AbortSignal): Promise<VideoPrevie
     });
     if (!response.ok) {
       await response.body?.cancel();
-      return [];
+      return empty;
     }
     const data = (await response.json()) as { code?: unknown; data?: unknown };
-    if (data.code !== 0 || !Array.isArray(data.data)) return [];
+    if (data.code !== 0 || !Array.isArray(data.data)) return empty;
     const selected = Number(url.searchParams.get("p"));
     for (const item of data.data) {
       if (!item || !Number.isSafeInteger(item.page) || item.page < 1 || item.page >= 1e9) continue;
-      if (parts.size >= 200 && item.page !== selected) continue;
+      seen.add(item.page);
+      if (parts.size >= 200 && item.page !== selected && !parts.has(item.page)) continue;
       const title = typeof item.part === "string" ? item.part.trim().slice(0, 200) : "";
       parts.set(item.page, title);
     }
   } catch {
-    return [];
+    return empty;
   }
-  return [...parts].sort(([a], [b]) => a - b).map(([number, title]) => ({ number, title }));
+  const list = [...parts].sort(([a], [b]) => a - b).map(([number, title]) => ({ number, title }));
+  return {
+    parts: list,
+    totalParts: seen.size,
+    partsTruncated: seen.size > list.length,
+  };
 }
 
-type Format = { height?: unknown; vcodec?: unknown; protocol?: unknown };
+type Format = { height?: unknown; vcodec?: unknown; acodec?: unknown; protocol?: unknown };
 type Metadata = Format & {
   title?: unknown;
   thumbnail?: unknown;
   duration?: unknown;
   playlist_index?: unknown;
 };
+
+function hasRealCodec(value: unknown) {
+  return typeof value === "string" && value.length > 0 && value !== "none";
+}
+
+function isPlayableFormat(format: Format | null | undefined) {
+  if (!format || typeof format !== "object") return false;
+  if (format.protocol === "mhtml") return false;
+  if (hasRealCodec(format.vcodec) || hasRealCodec(format.acodec)) return true;
+  return (
+    typeof format.height === "number" &&
+    Number.isInteger(format.height) &&
+    format.height > 0 &&
+    format.vcodec !== "none"
+  );
+}
 
 export async function probeVideo(input: unknown, locale: Locale, clientSignal?: AbortSignal) {
   const text = descriptions[locale];
@@ -204,7 +226,7 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
 
     const url = new URL(resolved);
     const bilibili = url.hostname === "www.bilibili.com";
-    const [stdout, parts] = await Promise.all([
+    const [stdout, partsInfo] = await Promise.all([
       runProbe(
         tools.command,
         [
@@ -230,20 +252,22 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
           "--print",
           `pre_process:${LIVE_PRINT_TEMPLATE}`,
           "--print",
-          "%(.{title,thumbnail,duration,height,vcodec,playlist_index})j",
+          "%(.{title,thumbnail,duration,height,vcodec,acodec,protocol,playlist_index})j",
           "--print",
-          "%(formats.:.{height,vcodec,protocol})j",
+          "%(formats.:.{height,vcodec,acodec,protocol})j",
           "--",
           resolved,
         ],
         tools.env,
         signal,
       ),
-      bilibili ? bilibiliParts(url, signal) : Promise.resolve([]),
+      bilibili
+        ? bilibiliParts(url, signal)
+        : Promise.resolve({ parts: [], totalParts: 0, partsTruncated: false }),
     ]);
     const lines = stdout.trim() ? stdout.trim().split(/\r?\n/) : [];
     const live = lines.length >= 1 ? parseLiveState(lines[0]) : null;
-    if (live) throw new DownloadError(liveMessage(live, messages), 422);
+    if (live) throw new DownloadError(videoErrorMessage(live, locale), 422);
     if (lines.length !== 3) throw new DownloadError(text.failed, 502);
     const [, metaLine, formatsLine] = lines;
     const [metadata, formats] = [metaLine, formatsLine].map((line) => JSON.parse(line)) as [
@@ -258,8 +282,25 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
     ) {
       throw new DownloadError(text.failed, 502);
     }
+    const allFormats = [metadata, ...(Array.isArray(formats) ? (formats as Format[]) : [])];
+    const hasPlayableFormats = allFormats.some((format) => isPlayableFormat(format));
+    const thumbnail = coverUrl(metadata.thumbnail, bilibili);
+    const duration =
+      typeof metadata.duration === "number" &&
+      Number.isFinite(metadata.duration) &&
+      metadata.duration > 0
+        ? metadata.duration
+        : null;
+    if (
+      !hasPlayableFormats &&
+      duration === null &&
+      thumbnail === null &&
+      partsInfo.totalParts === 0
+    ) {
+      throw new DownloadError(messages.unavailable, 502);
+    }
     const heights = new Set<number>();
-    for (const format of [metadata, ...(Array.isArray(formats) ? (formats as Format[]) : [])]) {
+    for (const format of allFormats) {
       if (
         format &&
         typeof format.height === "number" &&
@@ -275,19 +316,17 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
     return {
       url: resolved,
       title: metadata.title.trim().slice(0, 500),
-      thumbnail: coverUrl(metadata.thumbnail, bilibili),
-      duration:
-        typeof metadata.duration === "number" &&
-        Number.isFinite(metadata.duration) &&
-        metadata.duration > 0
-          ? metadata.duration
-          : null,
+      thumbnail,
+      duration,
       maxHeight: sorted[0] ?? null,
       heights: sorted,
-      parts,
+      parts: partsInfo.parts,
+      totalParts: partsInfo.totalParts,
+      partsTruncated: partsInfo.partsTruncated,
       selectedPart: bilibili
-        ? Number(url.searchParams.get("p")) || (parts.length > 1 ? 1 : null)
+        ? Number(url.searchParams.get("p")) || (partsInfo.parts.length > 1 ? 1 : null)
         : null,
+      ...(!hasPlayableFormats ? { limited: true as const } : {}),
     } satisfies VideoPreview;
   } catch (error) {
     if (error instanceof DownloadError) throw error;
@@ -297,7 +336,7 @@ export async function probeVideo(input: unknown, locale: Locale, clientSignal?: 
     }
     if (error instanceof ProbeFailure) {
       const live = liveStateFromError(error.detail);
-      if (live) throw new DownloadError(liveMessage(live, messages), 422);
+      if (live) throw new DownloadError(videoErrorMessage(live, locale), 422);
       throw new DownloadError(explainProbeFailure(error.detail, locale), 502);
     }
     throw new DownloadError(text.failed, 502);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  classifyVideoError,
   extractVideoUrls,
   isVideoScratch,
   MAX_SHARE_TEXT,
@@ -167,4 +168,16 @@ test("cover output configures thumbnail extraction and JPEG verification", () =>
   assert.equal(verify[verify.indexOf("-f") + 1], "jpeg_pipe");
   assert.equal(verify[verify.indexOf("-c:v") + 1], "mjpeg");
   assert.equal(verify[verify.indexOf("-map") + 1], "0:v:0");
+});
+
+test("classifies shared video availability, sign-in, format, and live errors", () => {
+  assert.equal(classifyVideoError("Private video. Sign in if you've been granted access"), "restricted");
+  assert.equal(classifyVideoError("Video unavailable"), "unavailable");
+  assert.equal(classifyVideoError("This video may be deleted or geo-restricted"), "unavailable");
+  assert.equal(classifyVideoError("The uploader has not made this video available in your country"), "unavailable");
+  assert.equal(classifyVideoError("This video is no longer available due to a copyright claim"), "unavailable");
+  assert.equal(classifyVideoError("Requested format is not available"), "format");
+  assert.equal(classifyVideoError("Live stream recording is not available."), "live");
+  assert.equal(classifyVideoError("This live event will begin in 2 hours."), "upcoming");
+  assert.equal(classifyVideoError("Some unknown extractor detail"), null);
 });

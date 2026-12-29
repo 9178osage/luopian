@@ -1,4 +1,5 @@
 import { Film, Image as ImageIcon, LoaderCircle } from "lucide-react";
+import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import type { VideoPreview } from "@/lib/downloader/probe.server";
@@ -32,6 +33,32 @@ export function VideoPreviewCard({
   onDownloadCover?: () => void;
 }) {
   const text = copy(locale);
+  const partKey = `${preview.url}\0${part ?? ""}`;
+  const [syncedKey, setSyncedKey] = useState(partKey);
+  const [customPart, setCustomPart] = useState(part != null ? String(part) : "");
+  const [partError, setPartError] = useState<string | null>(null);
+  if (syncedKey !== partKey) {
+    setSyncedKey(partKey);
+    setCustomPart(part != null ? String(part) : "");
+    setPartError(null);
+  }
+
+  function jumpToPart() {
+    const trimmed = customPart.trim();
+    const parsed = Number(trimmed);
+    if (
+      !/^\d+$/.test(trimmed) ||
+      !Number.isSafeInteger(parsed) ||
+      parsed < 1 ||
+      parsed > preview.totalParts
+    ) {
+      setPartError(text.invalidPart(preview.totalParts));
+      return;
+    }
+    setPartError(null);
+    if (parsed !== part) onPartChange(parsed);
+  }
+
   return (
     <div className="mt-3 rounded-sm border border-line bg-bg p-3" aria-live="polite">
       {showDetails && (
@@ -62,10 +89,14 @@ export function VideoPreviewCard({
               <p className="mt-1 text-xs text-muted">
                 {text.previewQuality(preview.heights.map((height) => `${height}p`).join(" / "))}
               </p>
+            ) : preview.maxHeight != null ? (
+              <p className="mt-1 text-xs text-muted">
+                {text.previewMaxQuality(preview.maxHeight)}
+              </p>
             ) : (
-              preview.maxHeight != null && (
-                <p className="mt-1 text-xs text-muted">
-                  {text.previewMaxQuality(preview.maxHeight)}
+              preview.limited && (
+                <p role="status" className="mt-1 text-xs text-danger">
+                  {text.previewLimited}
                 </p>
               )
             )}
@@ -90,22 +121,63 @@ export function VideoPreviewCard({
         </div>
       )}
       {preview.parts.length > 1 && (
-        <label
-          className={showDetails ? "mt-3 block text-xs font-medium" : "block text-xs font-medium"}
-        >
-          {text.part}
-          <select
-            value={part ?? preview.parts[0]?.number}
-            onChange={(event) => onPartChange(Number(event.target.value))}
-            className="mt-1 block min-h-10 w-full rounded-sm border border-line-strong bg-bg px-2 text-sm focus:border-accent focus:outline-none"
-          >
-            {preview.parts.map(({ number, title }) => (
-              <option key={number} value={number}>
-                P{number} · {title}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div className={showDetails ? "mt-3" : undefined}>
+          <label className="block text-xs font-medium">
+            {text.part}
+            <select
+              value={part ?? preview.parts[0]?.number}
+              onChange={(event) => onPartChange(Number(event.target.value))}
+              className="mt-1 block min-h-10 w-full rounded-sm border border-line-strong bg-bg px-2 text-sm focus:border-accent focus:outline-none"
+            >
+              {preview.parts.map(({ number, title }) => (
+                <option key={number} value={number}>
+                  P{number} · {title}
+                </option>
+              ))}
+              {part != null && !preview.parts.some((item) => item.number === part) && (
+                <option value={part}>P{part}</option>
+              )}
+            </select>
+          </label>
+          {preview.partsTruncated && (
+            <div className="mt-2">
+              <p className="text-xs text-muted">
+                {text.partsTruncated(preview.parts.length, preview.totalParts)}
+              </p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={preview.totalParts}
+                  step={1}
+                  aria-label={text.partNumber}
+                  aria-invalid={Boolean(partError)}
+                  value={customPart}
+                  onChange={(event) => {
+                    setCustomPart(event.target.value);
+                    setPartError(null);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      jumpToPart();
+                    }
+                  }}
+                  className="min-h-9 w-28 rounded-sm border border-line-strong bg-bg px-2 text-sm tabular-nums focus:border-accent focus:outline-none"
+                />
+                <Button type="button" variant="quiet" size="sm" onClick={jumpToPart}>
+                  {text.goToPart}
+                </Button>
+              </div>
+              {partError && (
+                <p role="alert" className="mt-1 text-xs text-danger">
+                  {partError}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

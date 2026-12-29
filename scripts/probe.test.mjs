@@ -6,6 +6,11 @@ import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const privateVideo = "Priv0123456";
+const geoBlockedVideo = "Geo01234567";
+const placeholderVideo = "Hold0123456";
+const storyboardOnlyVideo = "Mhtm0123456";
+const limitedVideo = "Limt0123456";
+const audioOnlyVideo = "AudO0123456";
 const slowVideo = "Slow0123456";
 const stubbornVideo = "Stub0123456";
 const liveVideo = "Live0123456";
@@ -46,6 +51,10 @@ if (url.searchParams.get("v") === "${privateVideo}") {
   console.error("ERROR: [youtube] ${privateVideo}: Private video. Sign in if you've been granted access");
   process.exit(1);
 }
+if (url.searchParams.get("v") === "${geoBlockedVideo}") {
+  console.error("ERROR: [youtube] ${geoBlockedVideo}: This video may be deleted or geo-restricted");
+  process.exit(1);
+}
 if (url.searchParams.get("v") === "${slowVideo}") {
   // yt-dlp starts helpers of its own. They must stop with the preview.
   spawn(process.execPath, ["-e", ${JSON.stringify(
@@ -72,6 +81,22 @@ if (url.searchParams.get("v") === "${slowVideo}") {
   process.exit(1);
 } else if (url.searchParams.get("v") === "${emptyVideo}") {
   // Simulates yt-dlp exiting 0 without printing anything.
+} else if (url.searchParams.get("v") === "${placeholderVideo}") {
+  console.log("{}");
+  console.log(JSON.stringify({ title: "[Deleted video]", thumbnail: null, duration: null }));
+  console.log("[]");
+} else if (url.searchParams.get("v") === "${storyboardOnlyVideo}") {
+  console.log("{}");
+  console.log(JSON.stringify({ title: "Placeholder only", thumbnail: null, duration: null }));
+  console.log(JSON.stringify([{ height: 1500, vcodec: "mjpeg", protocol: "mhtml" }]));
+} else if (url.searchParams.get("v") === "${limitedVideo}") {
+  console.log("{}");
+  console.log(JSON.stringify({ title: "Metadata without formats", thumbnail: null, duration: 95 }));
+  console.log("[]");
+} else if (url.searchParams.get("v") === "${audioOnlyVideo}") {
+  console.log("{}");
+  console.log(JSON.stringify({ title: "Audio track", thumbnail: null, duration: 120 }));
+  console.log(JSON.stringify([{ vcodec: "none", acodec: "opus", protocol: "https" }]));
 } else {
   console.log(JSON.stringify(
     url.searchParams.get("v") === "${replayVideo}"
@@ -128,12 +153,16 @@ test("previews metadata without downloading media and preserves the selected Bil
       { number: 1, title: "First" },
       { number: 2, title: "Second" },
     ],
+    totalParts: 2,
+    partsTruncated: false,
     selectedPart: 2,
   });
   const youtube = await probeVideo("https://youtu.be/jNQXAC9IVRw", "en");
   assert.equal(youtube.thumbnail, null);
   assert.equal(youtube.selectedPart, null);
   assert.deepEqual(youtube.parts, []);
+  assert.equal(youtube.totalParts, 0);
+  assert.equal(youtube.partsTruncated, false);
   await assert.rejects(probeVideo("http://127.0.0.1/private", "en"), { status: 400 });
   assert.equal(fetched.mock.callCount(), 2);
 });
@@ -187,4 +216,65 @@ test("preview rejects live states with specific messages while allowing replays"
     status: 502,
     message: /Couldn’t preview this video/,
   });
+});
+
+test("preview rejects empty placeholder metadata, flags limited metadata, and handles audio-only and geo errors", async () => {
+  await assert.rejects(probeVideo(`https://youtu.be/${placeholderVideo}`, "en"), {
+    status: 502,
+    message: /unavailable/i,
+  });
+  await assert.rejects(probeVideo(`https://youtu.be/${storyboardOnlyVideo}`, "zh"), {
+    status: 502,
+    message: /视频不可用/,
+  });
+
+  const limited = await probeVideo(`https://youtu.be/${limitedVideo}`, "en");
+  assert.equal(limited.limited, true);
+  assert.deepEqual(limited.heights, []);
+  assert.equal(limited.maxHeight, null);
+
+  const audio = await probeVideo(`https://youtu.be/${audioOnlyVideo}`, "en");
+  assert.equal(audio.limited, undefined);
+  assert.deepEqual(audio.heights, []);
+
+  await assert.rejects(probeVideo(`https://youtu.be/${geoBlockedVideo}`, "en"), {
+    status: 502,
+    message: /unavailable/i,
+  });
+  await assert.rejects(probeVideo(`https://youtu.be/${geoBlockedVideo}`, "zh"), {
+    status: 502,
+    message: /地区限制/,
+  });
+});
+
+test("preview reports totalParts and truncation state when Bilibili parts exceed 200", async (t) => {
+  const manyParts = Array.from({ length: 250 }, (_, index) => ({
+    page: index + 1,
+    part: `Part ${index + 1}`,
+  }));
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input);
+    const total = url.searchParams.get("bvid") === "BV1exact2010" ? 201 : 250;
+    return Response.json({ code: 0, data: manyParts.slice(0, total) });
+  });
+
+  const defaultView = await probeVideo("https://www.bilibili.com/video/BV1xx411c7mD", "en");
+  assert.equal(defaultView.parts.length, 200);
+  assert.equal(defaultView.parts.at(-1)?.number, 200);
+  assert.equal(defaultView.totalParts, 250);
+  assert.equal(defaultView.partsTruncated, true);
+  assert.equal(defaultView.selectedPart, 1);
+
+  const jumped = await probeVideo("https://www.bilibili.com/video/BV1xx411c7mD?p=235", "zh");
+  assert.equal(jumped.parts.length, 201);
+  assert.equal(jumped.parts.some((item) => item.number === 235), true);
+  assert.equal(jumped.parts.some((item) => item.number === 201), false);
+  assert.equal(jumped.totalParts, 250);
+  assert.equal(jumped.partsTruncated, true);
+  assert.equal(jumped.selectedPart, 235);
+
+  const exactAll = await probeVideo("https://www.bilibili.com/video/BV1exact2010?p=201", "en");
+  assert.equal(exactAll.parts.length, 201);
+  assert.equal(exactAll.totalParts, 201);
+  assert.equal(exactAll.partsTruncated, false);
 });

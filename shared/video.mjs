@@ -1,6 +1,7 @@
 /** @typedef {"best" | "hd1080"} Quality */
 /** @typedef {(typeof OUTPUTS)[number]} Output */
 /** @typedef {"live" | "upcoming" | "post_live"} LiveRejection */
+/** @typedef {LiveRejection | "restricted" | "unavailable" | "format"} VideoErrorKind */
 
 export const LIVE_MATCH_FILTER =
   "!is_live & live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live";
@@ -114,7 +115,7 @@ export function extractDownloadUrls(raw, includeFiles = true) {
   const urls = new Set();
   for (const line of raw.split(/\r?\n|[,，、；;。](?=https?:\/\/)/i)) {
     const whole = line.trim();
-    if (/^https?:\/\/[^\s<>"'{}「」『』【】《》〈〉]+$/i.test(whole)) {
+    if (/^https?:\/\/[^\s<>"'{}，。！？、；：…「」『』【】《》〈〉]+$/i.test(whole)) {
       const url = normalizeVideoUrl(whole) ?? (includeFiles ? normalizeFileUrl(whole) : null);
       if (url) {
         urls.add(url);
@@ -296,6 +297,27 @@ export function liveStateFromError(detail) {
   if (/this live event will begin|premieres in/i.test(detail)) return "upcoming";
   if (/post[- ]?live|live stream recording is being processed/i.test(detail)) return "post_live";
   if (/live stream recording is not available|is currently live/i.test(detail)) return "live";
+  return null;
+}
+
+/**
+ * Classifies yt-dlp error lines into stable categories shared by preview and download.
+ * @param {string | null | undefined} detail
+ * @returns {VideoErrorKind | null}
+ */
+export function classifyVideoError(detail) {
+  if (!detail) return null;
+  const live = liveStateFromError(detail);
+  if (live) return live;
+  if (/sign[ -]?in|log[ -]?in|confirm you.re not a bot/i.test(detail)) return "restricted";
+  if (
+    /unavailable|private video|removed|\bdeleted\b|geo[- ]?restricted|not (?:made this video )?available in your country|blocked.*in your country|no longer available|copyright claim|account associated with this video has been terminated/i.test(
+      detail,
+    )
+  ) {
+    return "unavailable";
+  }
+  if (/requested format|no video formats/i.test(detail)) return "format";
   return null;
 }
 
